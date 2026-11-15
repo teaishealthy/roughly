@@ -265,4 +265,7 @@ def test_ecosystem_malfeasance_always_write(runner: CliRunner, server_port: int)
         assert result.exit_code == 0, result.output
         report_path = Path("malfeasance_report.json")
         assert report_path.exists()
-        json.loads(report_path.read_text(encoding="utf-8"))
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        assert set(report) == {"responses"}
+        assert len(report["responses"]) == 1
+        assert set(report["responses"][0]) == {"rand", "publicKey", "request", "response"}

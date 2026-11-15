@@ -7,7 +7,7 @@ import json
 import logging
 import os
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 
 from roughly.client import VerifiableResponse, send_request
 from roughly.errors import VerificationError
@@ -36,11 +36,15 @@ class BadReport(RoughtimeError):  # noqa: N818
     """Raised when a malfeasance report is invalid."""
 
 
-class MalfeasanceReport(TypedDict):
-    rand: str
+class MalfeasanceResponse(TypedDict):
+    rand: NotRequired[str]
     request: str
     response: str
     publicKey: str
+
+
+class MalfeasanceReport(TypedDict):
+    responses: list[MalfeasanceResponse]
 
 
 @dataclass
@@ -221,7 +225,7 @@ def responses_consistent(
 
 def malfeasance_report(
     responses: Iterable[tuple[VerifiableResponse, bytes]], servers: Iterable[Server]
-) -> list[MalfeasanceReport]:
+) -> MalfeasanceReport:
     """Generate a malfeasance report from server responses. Does not check for malfeasance itself.
 
     Args:
@@ -229,11 +233,11 @@ def malfeasance_report(
         servers (Iterable[Server]): The servers that were queried.
 
     Returns:
-        list[MalfeasanceReport]: The generated malfeasance report.
+        MalfeasanceReport: The generated malfeasance report.
     """
-    report: list[MalfeasanceReport] = []
+    entries: list[MalfeasanceResponse] = []
     for server, (response, rand) in zip(servers, responses, strict=True):
-        report.append(
+        entries.append(
             {
                 "rand": base64.b64encode(rand).decode("utf-8"),
                 "request": base64.b64encode(response.request).decode("utf-8"),
@@ -241,16 +245,16 @@ def malfeasance_report(
                 "publicKey": base64.b64encode(server.public_key).decode("utf-8"),
             }
         )
-    return report
+    return {"responses": entries}
 
 
 def confirm_malfeasance(
-    report: Iterable[MalfeasanceReport],
+    report: MalfeasanceReport,
 ) -> bool:
     """Confirm whether a malfeasance report indicates inconsistent responses.
 
     Args:
-        report (Iterable[MalfeasanceReport]): The malfeasance report to check.
+        report (MalfeasanceReport): The malfeasance report to check.
 
     Raises:
         BadReport: If the malfeasance report is invalid.
@@ -260,8 +264,10 @@ def confirm_malfeasance(
     """
     responses: list[tuple[VerifiableResponse, bytes]] = []
 
-    for entry in report:
-        rand = base64.b64decode(entry["rand"])
+    for index, entry in enumerate(report["responses"]):
+        if index and "rand" not in entry:
+            raise BadReport("Missing rand in malfeasance report")
+        rand = base64.b64decode(entry.get("rand", ""))
         request = base64.b64decode(entry["request"])
         response_bytes = base64.b64decode(entry["response"])
         public_key = base64.b64decode(entry["publicKey"])

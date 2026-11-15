@@ -49,3 +49,26 @@ async def test_ecosystem() -> None:
 
         if roughly.ecosystem.confirm_malfeasance(report):
             raise RuntimeError("Malfeasance confirmed in test_ecosystem")
+
+
+@pytest.mark.asyncio
+async def test_malfeasance_report_format_and_optional_first_rand() -> None:
+    async with run_server():
+        servers = [SERVER, SERVER]
+        responses = await roughly.ecosystem.query_servers(servers)
+        report = roughly.ecosystem.malfeasance_report(responses, servers)
+
+        assert set(report) == {"responses"}
+        assert len(report["responses"]) == 2
+        for entry, (response, rand) in zip(report["responses"], responses, strict=True):
+            assert set(entry) == {"rand", "publicKey", "request", "response"}
+            assert base64.b64decode(entry["rand"]) == rand
+            assert base64.b64decode(entry["publicKey"]) == SERVER.public_key
+            assert base64.b64decode(entry["request"]) == response.request
+            assert base64.b64decode(entry["response"]) == response.raw
+
+        del report["responses"][0]["rand"]
+        assert not roughly.ecosystem.confirm_malfeasance(report)
+        del report["responses"][1]["rand"]
+        with pytest.raises(roughly.ecosystem.BadReport, match="Missing rand"):
+            roughly.ecosystem.confirm_malfeasance(report)
