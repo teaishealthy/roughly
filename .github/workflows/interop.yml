@@ -18,17 +18,28 @@ jobs:
 
         steps:
             - parallel:
-                - name: Checkout roughly
-                  uses: actions/checkout@v4
-                  with:
-                      path: roughly-src
+                  - name: Checkout roughly
+                    uses: actions/checkout@v4
+                    with:
+                        path: roughly-src
 
-                - name: Checkout Plummet and submodules
-                  uses: actions/checkout@v4
-                  with:
-                      repository: ietf-wg-ntp/Roughtime-interop-code
-                      path: plummet
-                      submodules: recursive
+                  - name: Checkout Plummet and submodules
+                    uses: actions/checkout@v4
+                    with:
+                        repository: ietf-wg-ntp/Roughtime-interop-code
+                        path: plummet
+                        submodules: recursive
+
+                  - name: Set up Docker Buildx
+                    uses: docker/setup-buildx-action@v3
+
+                  - name: Expose GitHub Actions runtime for buildx cache
+                    uses: crazy-max/ghaction-github-runtime@v3
+
+                  - name: Set up Python
+                    uses: actions/setup-python@v5
+                    with:
+                        python-version: "3.12"
 
             - name: Substitute current checkout into the roughly implementation
               run: |
@@ -39,19 +50,29 @@ jobs:
               working-directory: plummet
               run: git apply ../roughly-src/.github/patches/plummet.patch
 
-            - name: Set up Docker Buildx
-              uses: docker/setup-buildx-action@v3
+            - name: Build all images
+              id: images
+              background: true
+              working-directory: plummet/implementations
+              shell: bash
+              run: |
+                  # Match Plummet's Compose tags and keep each target's cache independent.
+                  targets=$(docker buildx bake -f docker-compose.yml --print | jq -r '.target | keys[]')
+                  bake_args=()
+                  while IFS= read -r target; do
+                      bake_args+=(
+                          --set "${target}.tags=plummet-${target}:latest"
+                          --set "${target}.cache-from=type=gha,scope=plummet-${target}"
+                          --set "${target}.cache-to=type=gha,scope=plummet-${target},mode=max"
+                      )
+                  done <<< "$targets"
 
-            # `docker buildx bake` needs these to talk to the GitHub Actions cache
-            # backend (type=gha). docker/build-push-action sets them up internally;
-            # calling bake directly requires exposing them ourselves.
-            - name: Expose GitHub Actions runtime for buildx cache
-              uses: crazy-max/ghaction-github-runtime@v3
+                  docker buildx bake -f docker-compose.yml "${bake_args[@]}" --load
 
-            - name: Set up Python
-              uses: actions/setup-python@v5
-              with:
-                  python-version: "3.12"
+            - name: Pull Plummet packet capture image
+              id: netshoot
+              background: true
+              run: docker pull nicolaka/netshoot
 
             - name: Install Poetry
               uses: snok/install-poetry@v1
@@ -66,33 +87,16 @@ jobs:
                   restore-keys: |
                       poetry-${{ runner.os }}-
 
-            - parallel:
-                - name: Install Plummet dependencies
-                  working-directory: plummet
-                  run: poetry install
+            - name: Install Plummet dependencies
+              working-directory: plummet
+              run: poetry install
 
-                # buildx bake ignores the compose file's top-level `name: "plummet"` field
-                # (unlike `docker compose build`), so images must be tagged explicitly to
-                # match what Plummet's runtime compose file expects: plummet-<service>:latest.
-                - name: Build all images
-                  working-directory: plummet/implementations
-                  shell: bash
-                  run: |
-                      targets=$(docker buildx bake -f docker-compose.yml --print | jq -r '.target | keys[]')
-                      tag_args=()
-                      while IFS= read -r target; do
-                          tag_args+=(--set "${target}.tags=plummet-${target}:latest")
-                      done <<< "$targets"
-
-                      docker buildx bake -f docker-compose.yml \
-                          --set "*.cache-from=type=gha" \
-                          --set "*.cache-to=type=gha,mode=max" \
-                          "${tag_args[@]}" \
-                          --load
+            - name: Wait for Plummet images
+              wait: [images, netshoot]
 
             - name: Run Plummet
               working-directory: plummet
-              run: poetry run plummet --container docker --workers 4 --timeout 15 --focus roughly
+              run: poetry run plummet --container docker --workers 8 --timeout 15 --focus roughly
 
             - name: Summarize results
               if: always()
