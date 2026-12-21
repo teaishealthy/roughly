@@ -265,32 +265,26 @@ def test_ecosystem_malfeasance_insufficient_servers(runner: CliRunner, server_po
         assert not Path("malfeasance_report.json").exists()
 
 
-def test_ecosystem_malfeasance_clean(runner: CliRunner, endpoints: list[tuple[int, str]]) -> None:
-    with runner.isolated_filesystem():
-        _write_ecosystem(Path("ecosystem.json"), endpoints)
-        result = runner.invoke(roughly.cli.cli, ["ecosystem", "malfeasance"])
-        assert result.exit_code == 0, result.output
-        assert "No malfeasance detected." in result.output
-        assert not Path("malfeasance_report.json").exists()
-
-
-def test_ecosystem_malfeasance_always_write(
-    runner: CliRunner, endpoints: list[tuple[int, str]]
+@pytest.mark.parametrize("always_write", [False, True], ids=["default", "always-write"])
+def test_ecosystem_malfeasance_clean(
+    runner: CliRunner, endpoints: list[tuple[int, str]], *, always_write: bool
 ) -> None:
     with runner.isolated_filesystem():
         _write_ecosystem(Path("ecosystem.json"), endpoints)
-        result = runner.invoke(
-            roughly.cli.cli,
-            ["ecosystem", "malfeasance", "--always-write"],
-        )
+        command = ["ecosystem", "malfeasance"]
+        if always_write:
+            command.append("--always-write")
+        result = runner.invoke(roughly.cli.cli, command)
+
         assert result.exit_code == 0, result.output
         report_path = Path("malfeasance_report.json")
-        assert report_path.exists()
-        report = json.loads(report_path.read_text(encoding="utf-8"))
-        assert set(report) == {"responses"}
-        assert len(report["responses"]) == 6
-        assert set(report["responses"][0]) == {"rand", "publicKey", "request", "response"}
-        assert not roughly.ecosystem.confirm_malfeasance(report)
+        assert report_path.exists() is always_write
+        if always_write:
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            assert len(report["responses"]) == 6
+            assert not roughly.ecosystem.confirm_malfeasance(report)
+        else:
+            assert "No malfeasance detected." in result.output
 
 
 def test_malfeasance_repeats_once_and_preserves_first_report(runner: CliRunner) -> None:

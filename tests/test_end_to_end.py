@@ -7,13 +7,14 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import pytest
+import pytest_asyncio
 
 from roughly import client, ecosystem, server
 from roughly.errors import RoughtimeError
 from roughly.shared import RFC_VERSION
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncGenerator, AsyncIterator
 
 
 @contextlib.asynccontextmanager
@@ -33,6 +34,12 @@ async def run_server() -> AsyncIterator[ecosystem.Server]:
         )
     finally:
         transport.close()
+
+
+@pytest_asyncio.fixture
+async def measurement_servers() -> AsyncGenerator[list[ecosystem.Server]]:
+    async with contextlib.AsyncExitStack() as stack:
+        yield [await stack.enter_async_context(run_server()) for _ in range(3)]
 
 
 @pytest.mark.asyncio
@@ -77,50 +84,50 @@ async def test_measurement_requires_three_distinct_keys() -> None:
 
 
 @pytest.mark.asyncio
-async def test_addresses_are_alternatives_and_failed_measurements_abort() -> None:
-    async with contextlib.AsyncExitStack() as stack:
-        servers = [await stack.enter_async_context(run_server()) for _ in range(3)]
-        target = servers[0]
-        address = target.addresses[0]
-        target.addresses = [ecosystem.Address("udp", "invalid"), address, address]
-        with patch.object(ecosystem, "send_request", wraps=client.send_request) as send:
-            responses = await ecosystem.query_servers(servers)
-        assert send.await_count == len(responses) == 6
+async def test_addresses_are_alternatives_and_failed_measurements_abort(
+    measurement_servers: list[ecosystem.Server],
+) -> None:
+    target = measurement_servers[0]
+    address = target.addresses[0]
+    target.addresses = [ecosystem.Address("udp", "invalid"), address, address]
+    with patch.object(ecosystem, "send_request", wraps=client.send_request) as send:
+        responses = await ecosystem.query_servers(measurement_servers)
+    assert send.await_count == len(responses) == 6
 
-        with (
-            patch.object(ecosystem, "send_request", side_effect=TimeoutError),
-            pytest.raises(RoughtimeError, match="Failed to query"),
-        ):
-            await ecosystem.query_servers(servers)
+    with (
+        patch.object(ecosystem, "send_request", side_effect=TimeoutError),
+        pytest.raises(RoughtimeError, match="Failed to query"),
+    ):
+        await ecosystem.query_servers(measurement_servers)
 
 
 @pytest.mark.asyncio
-async def test_malfeasance_report_format_and_optional_first_rand() -> None:
-    async with contextlib.AsyncExitStack() as stack:
-        servers = [await stack.enter_async_context(run_server()) for _ in range(3)]
-        responses = await ecosystem.query_servers(servers)
-        report = ecosystem.malfeasance_report(iter(responses))
+async def test_malfeasance_report_format_and_optional_first_rand(
+    measurement_servers: list[ecosystem.Server],
+) -> None:
+    responses = await ecosystem.query_servers(measurement_servers)
+    report = ecosystem.malfeasance_report(iter(responses))
 
-        assert set(report) == {"responses"}
-        assert len(report["responses"]) == 6
-        for entry, (target, response, rand) in zip(report["responses"], responses, strict=True):
-            assert set(entry) == {"rand", "publicKey", "request", "response"}
-            assert base64.b64decode(entry["rand"]) == rand
-            assert base64.b64decode(entry["publicKey"]) == target.public_key
-            assert base64.b64decode(entry["request"]) == response.request
-            assert base64.b64decode(entry["response"]) == response.raw
+    assert set(report) == {"responses"}
+    assert len(report["responses"]) == 6
+    for entry, (target, response, rand) in zip(report["responses"], responses, strict=True):
+        assert set(entry) == {"rand", "publicKey", "request", "response"}
+        assert base64.b64decode(entry["rand"]) == rand
+        assert base64.b64decode(entry["publicKey"]) == target.public_key
+        assert base64.b64decode(entry["request"]) == response.request
+        assert base64.b64decode(entry["response"]) == response.raw
 
-        del report["responses"][0]["rand"]
-        assert not ecosystem.confirm_malfeasance(report)
-        report["responses"][1]["rand"] = report["responses"][2]["rand"]
-        with pytest.raises(ecosystem.BadReport, match="Invalid nonce chaining"):
-            ecosystem.confirm_malfeasance(report)
-        report["responses"][1]["rand"] = ""
-        with pytest.raises(ecosystem.BadReport, match="Invalid rand length"):
-            ecosystem.confirm_malfeasance(report)
-        del report["responses"][1]["rand"]
-        with pytest.raises(ecosystem.BadReport, match="Missing rand"):
-            ecosystem.confirm_malfeasance(report)
+    del report["responses"][0]["rand"]
+    assert not ecosystem.confirm_malfeasance(report)
+    report["responses"][1]["rand"] = report["responses"][2]["rand"]
+    with pytest.raises(ecosystem.BadReport, match="Invalid nonce chaining"):
+        ecosystem.confirm_malfeasance(report)
+    report["responses"][1]["rand"] = ""
+    with pytest.raises(ecosystem.BadReport, match="Invalid rand length"):
+        ecosystem.confirm_malfeasance(report)
+    del report["responses"][1]["rand"]
+    with pytest.raises(ecosystem.BadReport, match="Missing rand"):
+        ecosystem.confirm_malfeasance(report)
 
 
 @pytest.mark.asyncio
@@ -132,18 +139,18 @@ async def test_malfeasance_report_format_and_optional_first_rand() -> None:
         ((8, 5, 2, 1, 4, 7), True),  # Only a non-adjacent pair across passes disagrees.
     ],
 )
-async def test_signed_causal_order(offsets: tuple[int, ...], *, detected: bool) -> None:
-    async with contextlib.AsyncExitStack() as stack:
-        servers = [await stack.enter_async_context(run_server()) for _ in range(3)]
-        start = server.Server.get_time()
-        readings = iter(offsets)
+async def test_signed_causal_order(
+    measurement_servers: list[ecosystem.Server], offsets: tuple[int, ...], *, detected: bool
+) -> None:
+    start = server.Server.get_time()
+    readings = iter(offsets)
 
-        async def query_at_time(*args: Any, **kwargs: Any) -> client.VerifiableResponse:
-            with patch.object(server.Server, "get_time", return_value=start + next(readings)):
-                return await client.send_request(*args, **kwargs)
+    async def query_at_time(*args: Any, **kwargs: Any) -> client.VerifiableResponse:
+        with patch.object(server.Server, "get_time", return_value=start + next(readings)):
+            return await client.send_request(*args, **kwargs)
 
-        with patch.object(ecosystem, "send_request", query_at_time):
-            responses = await ecosystem.query_servers(servers)
-        assert ecosystem.responses_consistent(iter(responses)) is not detected
-        report = ecosystem.malfeasance_report(responses)
-        assert ecosystem.confirm_malfeasance(report) is detected
+    with patch.object(ecosystem, "send_request", query_at_time):
+        responses = await ecosystem.query_servers(measurement_servers)
+    assert ecosystem.responses_consistent(iter(responses)) is not detected
+    report = ecosystem.malfeasance_report(responses)
+    assert ecosystem.confirm_malfeasance(report) is detected

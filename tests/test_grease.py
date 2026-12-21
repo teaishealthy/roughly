@@ -2,18 +2,14 @@ from __future__ import annotations
 
 import base64
 import logging
-from typing import TYPE_CHECKING
 from unittest.mock import patch
 
+import pytest
 from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric import ed25519
 
-from roughly import client, server
-from roughly.models import Message, Packet, SignedResponse, Tag, tags
-from roughly.shared import DRAFT_VERSION_ZERO, RESPONSE_CONTEXT_STRING, ProtocolProfile
-
-if TYPE_CHECKING:
-    import pytest
+from roughly import client, server, tags
+from roughly.models import Message, Packet, SignedResponse, Tag
+from roughly.shared import DRAFT_VERSION_ZERO, RFC_VERSION, ProtocolProfile, get_by_tag
 
 PRIVATE_KEY = base64.b64decode("BuXi3Chpe7Nj3gCXavLUIoGbxngyrWVa3pYIHswbzbU=")
 DRAFT_14 = DRAFT_VERSION_ZERO | 14
@@ -37,15 +33,10 @@ def _make_response_message(srv: server.Server, profile: ProtocolProfile = PROFIL
     return Packet.from_bytes(raw).message
 
 
-def _verify_srep_signature(srv: server.Server, message: Message) -> bool:
-    srep = next(t for t in message.tags if t.tag == tags.SREP)
-    sig = next(t for t in message.tags if t.tag == tags.SIG)
-    pubkey = ed25519.Ed25519PublicKey.from_public_bytes(server.public_key_bytes(srv.delegated_key))
-    try:
-        pubkey.verify(sig.value, RESPONSE_CONTEXT_STRING + srep.value)
-    except InvalidSignature:
-        return False
-    return True
+def _verify_srep_signature(srv: server.Server, profile: ProtocolProfile, message: Message) -> None:
+    srep = get_by_tag(message.tags, tags.SREP)
+    sig = get_by_tag(message.tags, tags.SIG)
+    srv.delegated_key.public_key().verify(sig.value, profile.response_context + srep.value)
 
 
 def test_grease_add_undefined_tag_adds_one_tag() -> None:
@@ -75,27 +66,25 @@ def test_grease_change_time_invalidates_signature() -> None:
     # draft-16 §7 requires that incorrect times are paired with invalid signatures.
     srv = _make_server()
     msg = _make_response_message(srv)
-    assert _verify_srep_signature(srv, msg), "baseline signature should be valid"
+    _verify_srep_signature(srv, PROFILE_14, msg)
 
     server.grease_change_time(srv, PROFILE_14, msg)
 
-    assert not _verify_srep_signature(srv, msg), (
-        "time grease must produce an invalid signature"
-    )
+    with pytest.raises(InvalidSignature):
+        _verify_srep_signature(srv, PROFILE_14, msg)
 
 
-def test_grease_change_version_resigns_with_unsupported_version() -> None:
-    srv = _make_server()
-    msg = _make_response_message(srv)
+@pytest.mark.parametrize("version", [DRAFT_14, RFC_VERSION], ids=["draft-14", "rfc"])
+def test_grease_change_version_resigns_with_unsupported_version(version: int) -> None:
+    srv = _make_server(versions=(version,))
+    profile = ProtocolProfile.from_version(version)
+    msg = _make_response_message(srv, profile)
 
-    server.grease_change_version(srv, PROFILE_14, msg)
+    server.grease_change_version(srv, profile, msg)
 
-    srep_raw = next(t for t in msg.tags if t.tag == tags.SREP).value
-    srep = SignedResponse.from_bytes(srep_raw, profile=PROFILE_14)
-    assert srep.version not in srv.versions, "greased version must not be in supported set"
-    assert _verify_srep_signature(srv, msg), (
-        "version grease must keep SREP signature valid (re-signed)"
-    )
+    srep = SignedResponse.from_bytes(get_by_tag(msg.tags, tags.SREP).value, profile=profile)
+    assert srep.version not in srv.versions
+    _verify_srep_signature(srv, profile, msg)
 
 
 def test_grease_message_applies_at_least_one_greaser(caplog: pytest.LogCaptureFixture) -> None:
@@ -207,3 +196,45 @@ def test_grease_disabled_by_default_in_handle_batch() -> None:
         response, *_ = server.handle_batch(srv, (req_packet.dump(),))
 
     assert response is not None
+
+
+@pytest.mark.parametrize("time_first", [True, False])
+def test_rfc_combined_grease_never_signs_incorrect_time(*, time_first: bool) -> None:
+    srv = _make_server(versions=(RFC_VERSION,))
+    profile = ProtocolProfile.from_version(RFC_VERSION)
+    message = _make_response_message(srv, profile)
+    chosen = [server.grease_change_time, server.grease_change_version]
+    if not time_first:
+        chosen.reverse()
+
+    with (
+        patch.object(server.random, "sample", return_value=chosen),
+        # Both 42 and 43 are valid draws for either the version or the timestamp.
+        patch.object(server.random, "randint", side_effect=[2, 42, 43]),
+    ):
+        greased = server.grease_message(srv, profile, message)
+
+    raw_srep = get_by_tag(greased.tags, tags.SREP).value
+    srep = SignedResponse.from_bytes(raw_srep, profile=profile)
+    assert srep.midpoint in (42, 43)
+    assert srep.version not in srv.versions
+    # Check the signature directly, since the client also rejects the unsupported version.
+    with pytest.raises(InvalidSignature):
+        _verify_srep_signature(srv, profile, greased)
+
+
+def test_rfc_tag_grease_cannot_remove_the_new_tag() -> None:
+    srv = _make_server(versions=(RFC_VERSION,))
+    profile = ProtocolProfile.from_version(RFC_VERSION)
+    message = _make_response_message(srv, profile)
+    chosen = [server.grease_add_undefined_tag, server.grease_remove_random_tag]
+    with (
+        patch.object(server.random, "sample", return_value=chosen),
+        patch.object(server.random, "choices", return_value=list(b"YYYY")),
+        patch.object(server.random, "choice", side_effect=lambda items: items[-1]),
+    ):
+        greased = server.grease_message(srv, profile, message)
+
+    tag_ids = {tag.tag for tag in greased.tags}
+    assert tags.INDX not in tag_ids
+    assert tags.name_to_tag("YYYY") in tag_ids

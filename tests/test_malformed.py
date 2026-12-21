@@ -62,6 +62,10 @@ MALFORMED_MESSAGES = {
     ),
     # Single pair whose value section is not a whole number of words.
     "unaligned_values": struct.pack("<I", 1) + struct.pack("<I", tags.TYPE) + b"\x00" * 3,
+    "unsorted_tags": struct.pack("<IIII", 2, 32, tags.NONC, tags.VER)
+    + bytes(32)
+    + struct.pack("<I", DRAFT_15),
+    "duplicate_tags": struct.pack("<IIIIII", 2, 4, tags.VER, tags.VER, DRAFT_15, DRAFT_15),
 }
 
 

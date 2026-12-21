@@ -3,15 +3,9 @@ import pytest
 from roughly import client, server
 from roughly.shared import DRAFT_VERSION_ZERO, RFC_VERSION
 
-
-def test_default_client_and_server_negotiate_rfc() -> None:
-    srv = server.Server.create()
-    raw = client.build_request().dump()
-    response = server.handle_batch(srv, (raw,))[0]
-    assert response is not None
-    verified = client.VerifiableResponse.from_packet(raw=response, request=raw)
-    assert verified.version == RFC_VERSION
-    assert verified.verify(server.public_key_bytes(srv.long_term_key))
+DRAFT_12 = DRAFT_VERSION_ZERO | 12
+DRAFT_14 = DRAFT_VERSION_ZERO | 14
+DRAFT_15 = DRAFT_VERSION_ZERO | 15
 
 
 @pytest.mark.parametrize(
@@ -34,23 +28,29 @@ def test_version_preference(
     assert server.select_version(client_versions, frozenset(server_versions)) == expected
 
 
-@pytest.mark.parametrize("draft", [10, 11, 12, 13, 14, 15])
-def test_default_server_accepts_draft_only_clients(draft: int) -> None:
-    srv = server.Server.create()
-    version = DRAFT_VERSION_ZERO | draft
-    raw = client.build_request(versions=(version,)).dump()
+@pytest.mark.parametrize(
+    ("client_versions", "server_versions", "expected"),
+    [
+        pytest.param(None, None, RFC_VERSION, id="defaults-negotiate-rfc"),
+        pytest.param(None, (DRAFT_12,), DRAFT_12, id="draft-only-server"),
+        pytest.param((DRAFT_14, DRAFT_15), None, DRAFT_15, id="client-offers-two-drafts"),
+        *(
+            pytest.param(
+                (DRAFT_VERSION_ZERO | draft,), None, DRAFT_VERSION_ZERO | draft, id=f"draft-{draft}"
+            )
+            for draft in (10, 11, 12, 13, 14, 15)
+        ),
+    ],
+)
+def test_negotiated_version_roundtrip(
+    client_versions: tuple[int, ...] | None,
+    server_versions: tuple[int, ...] | None,
+    expected: int,
+) -> None:
+    srv = server.Server.create(versions=server_versions)
+    raw = client.build_request(versions=client_versions).dump()
     response = server.handle_batch(srv, (raw,))[0]
     assert response is not None
     verified = client.VerifiableResponse.from_packet(raw=response, request=raw)
-    assert verified.version == version
-    assert verified.verify(server.public_key_bytes(srv.long_term_key))
-
-
-def test_default_client_accepts_draft_only_server() -> None:
-    srv = server.Server.create(versions=(DRAFT_VERSION_ZERO | 12,))
-    raw = client.build_request().dump()
-    response = server.handle_batch(srv, (raw,))[0]
-    assert response is not None
-    verified = client.VerifiableResponse.from_packet(raw=response, request=raw)
-    assert verified.version == DRAFT_VERSION_ZERO | 12
+    assert verified.version == expected
     assert verified.verify(server.public_key_bytes(srv.long_term_key))
