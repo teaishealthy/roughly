@@ -12,7 +12,7 @@ import cryptography.exceptions
 from cryptography.hazmat.primitives.asymmetric import ed25519
 
 from roughly import tags
-from roughly.errors import PacketError, RoughtimeError, VerificationError
+from roughly.errors import FormatError, PacketError, RoughtimeError, VerificationError
 from roughly.models import (
     Message,
     Packet,
@@ -22,6 +22,8 @@ from roughly.models import (
 from roughly.shared import (
     GOOGLE_ROUGHTIME_SENTINEL,
     LAST_TOP_LEVEL_VER_VERSION,
+    RFC_VERSION,
+    UINT32_MAX,
     VERSIONS_SUPPORTED,
     ProtocolProfile,
     find_by_tag,
@@ -31,6 +33,7 @@ from roughly.shared import (
     partial_sha512,
     unpack_uint32,
     unpack_uint32_list,
+    versions_strictly_increasing,
 )
 
 if TYPE_CHECKING:
@@ -109,18 +112,18 @@ async def very_dangerously_send_request_and_do_not_verify(
     """As should be clear from the function name, this function sends a Roughtime request
     but does NOT verify the response in any way. This is dangerous and should only be used
     if you REALLY know what you're doing."""  # noqa: D205 D209
+    versions = tuple(versions) if versions is not None else None
+    payload = build_request(versions=versions, public_key=public_key, nonce=nonce).dump()
     logger.debug(
         "Sending request to %s:%d with versions=%s",
         host,
         port,
-        ", ".join(f"{v:#x}" for v in versions) if versions else "default",
+        format_versions(versions) if versions is not None else "default",
     )
     transport, protocol = await open_udp_socket(host, port)
     logger.debug("Opened UDP socket to %s:%d", host, port)
 
     try:
-        p = build_request(versions=versions, public_key=public_key, nonce=nonce)
-        payload = p.dump()
         transport.sendto(payload)
         logger.debug("Sent request to %s:%d", host, port)
 
@@ -140,10 +143,25 @@ def build_request(
     nonce: bytes | None = None,
 ) -> Packet:
     """Build a spec-compliant request padded to 1024 bytes (UDP)."""
-    if versions is None:
-        versions = VERSIONS_SUPPORTED
+    offered = VERSIONS_SUPPORTED if versions is None else tuple(versions)
+    if any(not 0 <= version <= UINT32_MAX for version in offered):
+        raise FormatError("VER entries must be uint32 values")
+    profiles = [
+        ProtocolProfile.from_version(version)
+        for version in offered
+        if version == RFC_VERSION or is_draft_version(version)
+    ]
+    if not profiles:
+        raise FormatError("VER must contain at least one supported version")
+    for profile in profiles:
+        max_versions = profile.max_versions
+        if max_versions is not None and len(offered) > max_versions:
+            raise FormatError(f"VER contains {len(offered)} entries (max {max_versions})")
+    requires_sorted_versions = any(profile.sorted_versions for profile in profiles)
+    if requires_sorted_versions and not versions_strictly_increasing(offered):
+        raise FormatError("VER list must be strictly ascending and unique")
 
-    ver = b"".join(struct.pack("<I", v) for v in versions)  # VER: uint32 list
+    ver = b"".join(struct.pack("<I", version) for version in offered)
 
     if nonce is None:
         nonce = os.urandom(32)
@@ -312,7 +330,7 @@ class VerifiableResponse(Response):
 
         return h == self.signed_response.root
 
-    def verify(self, long_term_public_key_bytes: bytes) -> bool:  # noqa: C901
+    def verify(self, long_term_public_key_bytes: bytes) -> bool:
         delegation_context_string = self._profile.delegation_context
 
         # 5.4. Validity of Response
@@ -324,19 +342,19 @@ class VerifiableResponse(Response):
         if srep.radius == 0:
             raise VerificationError("RADI must not be zero", reason="radius")
 
-        # §5.2.5 L701-704: VERS structure (skip Google profile, which has no VERS tag).
-        if srep.versions:
-            if len(srep.versions) > 32:  # noqa: PLR2004
+        # §5.2.5: VERS is mandatory for RFC 10049 and drafts with signed VER.
+        if self._profile.vers_tag_required or srep.versions:
+            max_versions = self._profile.max_versions
+            if max_versions is not None and len(srep.versions) > max_versions:
                 raise VerificationError(
-                    f"VERS contains {len(srep.versions)} entries (max 32)",
+                    f"VERS contains {len(srep.versions)} entries (max {max_versions})",
                     reason="versions",
                 )
-            for prev, curr in zip(srep.versions, srep.versions[1:], strict=False):
-                if curr <= prev:
-                    raise VerificationError(
-                        "VERS must be strictly ascending and unique",
-                        reason="versions",
-                    )
+            if not versions_strictly_increasing(srep.versions):
+                raise VerificationError(
+                    "VERS must be strictly ascending and unique",
+                    reason="versions",
+                )
             if srep.version not in srep.versions:
                 raise VerificationError(
                     f"VERS does not contain the response version {srep.version:#x}",

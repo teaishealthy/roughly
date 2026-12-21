@@ -36,10 +36,12 @@ async def run_server() -> AsyncIterator[ecosystem.Server]:
 
 
 @pytest.mark.asyncio
-async def test_server_and_client() -> None:
+@pytest.mark.parametrize("use_generator", [False, True])
+async def test_server_and_client(use_generator: bool) -> None:
     async with run_server() as target:
         host, port = target.addresses[0].address.split(":")
-        await client.send_request(host, int(port), target.public_key)
+        versions = (version for version in (RFC_VERSION,)) if use_generator else None
+        await client.send_request(host, int(port), target.public_key, versions=versions)
 
 
 @pytest.mark.asyncio

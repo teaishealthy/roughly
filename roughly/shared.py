@@ -4,6 +4,7 @@ import functools
 import struct
 from collections.abc import Callable
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import TYPE_CHECKING, TypeAlias, TypeVar
 
 from cryptography.hazmat.primitives import hashes
@@ -11,7 +12,7 @@ from cryptography.hazmat.primitives import hashes
 from roughly.errors import PacketError, RoughtimeError
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, MutableSequence
+    from collections.abc import Iterable, MutableSequence, Sequence
 
     from roughly.models import Tag
 
@@ -24,6 +25,8 @@ DEFAULT_PORT = 5319
 
 UINT32_SIZE = 4
 UINT64_SIZE = 8
+UINT32_MAX = (1 << (8 * UINT32_SIZE)) - 1
+MAX_VERSION_COUNT = 32
 
 
 ROUGHTIM = 0x4D49544847554F52
@@ -55,6 +58,10 @@ def format_versions(versions: Iterable[int]) -> str:
 
 def is_draft_version(version: int) -> bool:
     return version & DRAFT_VERSION_ZERO == DRAFT_VERSION_ZERO
+
+
+def versions_strictly_increasing(versions: Sequence[int]) -> bool:
+    return all(previous < current for previous, current in pairwise(versions))
 
 
 def partial_sha512(data: bytes) -> bytes:
@@ -113,6 +120,12 @@ class ProtocolProfile:
     max_path_hashes: int | None = None
     """Maximum number of PATH hashes."""
 
+    vers_tag_required: bool = False
+    """Whether SREP must list supported server versions in VERS."""
+
+    max_versions: int | None = None
+    """Maximum number of entries in VER requests and VERS responses."""
+
     @property
     def key(self) -> ProfileKey:
         return (self.hasher, self.leaf_from_request)
@@ -137,6 +150,8 @@ class ProtocolProfile:
                 cert_times_in_microseconds=False,
                 sorted_versions=True,
                 max_path_hashes=32,
+                vers_tag_required=True,
+                max_versions=MAX_VERSION_COUNT,
             )
 
         if version == GOOGLE_ROUGHTIME_SENTINEL:
@@ -193,6 +208,10 @@ class ProtocolProfile:
             )
 
         # draft 12+
+        max_versions = None
+        if version >= (DRAFT_VERSION_ZERO | 13):
+            max_versions = MAX_VERSION_COUNT
+
         return ProtocolProfile(
             version=version,
             hasher=partial_sha512,
@@ -208,6 +227,8 @@ class ProtocolProfile:
             cert_times_in_microseconds=False,
             sorted_versions=True,
             max_path_hashes=32,
+            vers_tag_required=True,
+            max_versions=max_versions,
         )
 
 

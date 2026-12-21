@@ -7,7 +7,6 @@ import os
 import string
 import time
 from collections import defaultdict
-from itertools import pairwise
 from random import SystemRandom
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -16,7 +15,7 @@ from cryptography.hazmat.primitives.asymmetric import ed25519
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-from roughly.errors import RoughtimeError
+from roughly.errors import FormatError, RoughtimeError
 from roughly.models import (
     Certificate,
     Delegation,
@@ -37,16 +36,19 @@ from roughly.shared import (
     PACKET_SIZE,
     RFC_DELEGATION_CONTEXT_STRING,
     RFC_VERSION,
+    UINT32_MAX,
     ProfileKey,
     ProtocolProfile,
     build_supported_versions,
     find_by_tag,
     format_versions,
     get_by_tag,
+    is_draft_version,
     partial_sha512,
     pop_by_tag,
     unpack_uint32,
     unpack_uint32_list,
+    versions_strictly_increasing,
 )
 
 random = SystemRandom()
@@ -230,6 +232,24 @@ class Server(NamedTuple):
         grease: bool = False,
         grease_probability: float | None = None,
     ) -> Server:
+        if not 0 < radius <= UINT32_MAX:
+            raise FormatError("RADI must be a nonzero uint32 value")
+        server_versions = (
+            CLIENT_VERSIONS_SUPPORTED if versions is None else tuple(sorted(set(versions)))
+        )
+        if not server_versions or any(
+            not 0 <= version <= UINT32_MAX
+            or (version != RFC_VERSION and not is_draft_version(version))
+            for version in server_versions
+        ):
+            raise FormatError("VERS must contain supported IETF Roughtime version numbers")
+        for version in server_versions:
+            max_versions = ProtocolProfile.from_version(version).max_versions
+            if max_versions is not None and len(server_versions) > max_versions:
+                raise FormatError(
+                    f"VERS contains {len(server_versions)} entries (max {max_versions})"
+                )
+
         cert_validity_seconds = validity_seconds
         if cert_validity_seconds is None:
             cert_validity_seconds = CERT_VALIDITY
@@ -267,7 +287,7 @@ class Server(NamedTuple):
             certificates=certificates,
             validity_seconds=validity_seconds,
             radius=radius,
-            versions=tuple(versions or CLIENT_VERSIONS_SUPPORTED),
+            versions=server_versions,
             grease=grease,
             grease_probability=grease_probability,
         )
@@ -331,11 +351,11 @@ class Request(NamedTuple):
         if len(self.nonce) != profile.nonce_size:
             raise PacketError(f"Invalid NONC size {len(self.nonce)}, expected {profile.nonce_size}")
 
-        if profile.sorted_versions:
-            # §5.1.1 L517: VER MUST be sorted ascending and MUST NOT repeat.
-            for prev, curr in pairwise(self.versions):
-                if curr <= prev:
-                    raise PacketError("VER list must be strictly ascending and unique")
+        max_versions = profile.max_versions
+        if max_versions is not None and len(self.versions) > max_versions:
+            raise PacketError(f"VER contains {len(self.versions)} entries (max {max_versions})")
+        if profile.sorted_versions and not versions_strictly_increasing(self.versions):
+            raise PacketError("VER list must be strictly ascending and unique")
 
 
 def select_version(client: Sequence[int], server_set: frozenset[int]) -> int | None:
@@ -386,6 +406,13 @@ def get_merkle_path(levels: list[list[bytes]], index: int) -> list[bytes]:
     return path
 
 
+def _radius_on_wire(radius: int, profile: ProtocolProfile) -> int:
+    radius_wire = radius * 1_000_000 if profile.midpoint_in_microseconds else radius
+    if not 0 < radius_wire <= UINT32_MAX:
+        raise FormatError("RADI must fit a nonzero uint32 in the negotiated version's units")
+    return radius_wire
+
+
 def build_response(
     server: Server,
     *,
@@ -397,10 +424,9 @@ def build_response(
     index: int,
 ) -> bytes:
     midpoint_wire = midpoint * 1_000_000 if profile.midpoint_in_microseconds else midpoint
-    radius_wire = server.radius * 1_000_000 if profile.midpoint_in_microseconds else server.radius
 
     srep = SignedResponse(
-        radius=radius_wire,
+        radius=_radius_on_wire(server.radius, profile),
         midpoint=midpoint_wire,
         root=root,
         version=profile.version,
@@ -516,6 +542,12 @@ def _process_group(
 ) -> None:
     ((_, _, profile), *_) = group
 
+    try:
+        radius_wire = _radius_on_wire(server.radius, profile)
+    except FormatError:
+        logger.exception("Dropping requests with an invalid response radius")
+        return
+
     requests_only = [req for _, req, _ in group]
     root, levels = build_merkle_tree(profile, requests_only)
 
@@ -525,9 +557,6 @@ def _process_group(
         if req_profile not in signed_responses:
             midpoint_wire = (
                 midpoint * 1_000_000 if req_profile.midpoint_in_microseconds else midpoint
-            )
-            radius_wire = (
-                server.radius * 1_000_000 if req_profile.midpoint_in_microseconds else server.radius
             )
             srep = SignedResponse(
                 radius=radius_wire,

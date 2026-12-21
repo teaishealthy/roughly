@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from roughly import client, server, tags
-from roughly.errors import PacketError, VerificationError
+from roughly.errors import FormatError, PacketError, VerificationError
 from roughly.models import Message, Packet, SignedResponse, Tag
 from roughly.shared import (
     DELEGATION_CONTEXT_STRING,
@@ -16,6 +16,7 @@ from roughly.shared import (
     RESPONSE_CONTEXT_STRING,
     RFC_VERSION,
     ROUGHTIM,
+    UINT32_MAX,
     VERSIONS_SUPPORTED,
     ProtocolProfile,
     partial_sha512,
@@ -883,18 +884,41 @@ def test_packet_rejects_trailing_data_past_declared_length() -> None:
 # §5.1.1 - server must reject malformed VER lists.
 
 
-def test_server_drops_request_with_unsorted_ver_list() -> None:
-    """§5.1.1 L517: VER MUST be sorted ascending. Counterpart to ...versions_sorted_and_unique."""
-    srv = make_server()
-    raw = client.build_request(versions=(DRAFT_15, DRAFT_14)).dump()
-    assert server.handle_batch(srv, (raw,)) == [None]
+@pytest.mark.parametrize(
+    "versions",
+    [
+        (),
+        (2,),
+        (RFC_VERSION, UINT32_MAX + 1),
+        (DRAFT_15, RFC_VERSION),
+        (RFC_VERSION, RFC_VERSION),
+        tuple(range(RFC_VERSION, 34)),
+    ],
+)
+def test_build_request_rejects_invalid_ver_list(versions: tuple[int, ...]) -> None:
+    with pytest.raises(FormatError, match="VER"):
+        client.build_request(versions=versions)
 
 
-def test_server_drops_request_with_duplicate_versions() -> None:
-    """§5.1.1 L517: VER MUST NOT repeat. Counterpart to ...versions_sorted_and_unique."""
+@pytest.mark.parametrize(
+    "versions",
+    [(DRAFT_15, RFC_VERSION), (RFC_VERSION, RFC_VERSION), tuple(range(RFC_VERSION, 34))],
+)
+def test_server_drops_request_with_invalid_ver_list(versions: tuple[int, ...]) -> None:
     srv = make_server()
-    raw = client.build_request(versions=(DRAFT_15, DRAFT_15)).dump()
-    assert server.handle_batch(srv, (raw,)) == [None]
+    message = Packet.from_bytes(make_request(versions=(RFC_VERSION,))).message
+    replace_tag(message, tags.VER, struct.pack(f"<{len(versions)}I", *versions))
+    assert server.handle_batch(srv, (remake_packet(message),)) == [None]
+
+
+@pytest.mark.parametrize(("version", "extra_count"), [(RFC_VERSION, 31), (DRAFT_12, 32)])
+def test_server_ignores_unknown_versions_in_ver_list(version: int, extra_count: int) -> None:
+    srv = make_server()
+    versions = tuple(sorted((version, *range(2, 2 + extra_count))))
+    request = make_request(versions=versions)
+    response = client.VerifiableResponse.from_packet(raw=roundtrip(srv, request), request=request)
+    assert response.version == version
+    assert response.verify(server.public_key_bytes(srv.long_term_key))
 
 
 # §5.1.2 - server must reject wrong nonce size for the chosen version.
@@ -960,6 +984,52 @@ def test_verify_rejects_zero_radius() -> None:
     resp = client.VerifiableResponse.from_packet(raw=tampered, request=raw)
     with pytest.raises(VerificationError):
         resp.verify(server.public_key_bytes(srv.long_term_key))
+
+
+@pytest.mark.parametrize("radius", [-1, 0, UINT32_MAX + 1])
+def test_server_rejects_invalid_radius_configuration(radius: int) -> None:
+    with pytest.raises(FormatError, match="RADI"):
+        server.Server.create(radius=radius)
+
+
+@pytest.mark.parametrize(
+    "versions", [(), (UINT32_MAX + 1,), (RFC_VERSION, *range(DRAFT_15, DRAFT_15 + 32))]
+)
+def test_server_rejects_invalid_vers_configuration(versions: tuple[int, ...]) -> None:
+    with pytest.raises(FormatError, match="VERS"):
+        server.Server.create(versions=versions)
+
+
+def test_server_emits_canonical_vers_list() -> None:
+    srv = server.Server.create(versions=(DRAFT_15, RFC_VERSION, DRAFT_15))
+    request = make_request(versions=(RFC_VERSION,))
+    response = client.VerifiableResponse.from_packet(raw=roundtrip(srv, request), request=request)
+    assert response.signed_response.versions == (RFC_VERSION, DRAFT_15)
+    assert response.verify(server.public_key_bytes(srv.long_term_key))
+
+
+@pytest.mark.parametrize("version", [RFC_VERSION, DRAFT_12])
+@pytest.mark.parametrize("omit", [False, True])
+def test_verify_rejects_missing_or_empty_vers(version: int, omit: bool) -> None:
+    srv = make_server()
+    request = make_request(versions=(version,))
+    message = Packet.from_bytes(roundtrip(srv, request)).message
+    srep_tag = get_tag(message, tags.SREP)
+    srep = Message.from_bytes(srep_tag.value)
+    if omit:
+        srep.tags.remove(get_tag(srep, tags.VERS))
+    else:
+        replace_tag(srep, tags.VERS, b"")
+    srep_tag.value = srep.to_bytes()
+    profile = ProtocolProfile.from_version(version)
+    replace_tag(
+        message, tags.SIG, srv.delegated_key.sign(profile.response_context + srep_tag.value)
+    )
+    response = client.VerifiableResponse.from_packet(raw=remake_packet(message), request=request)
+
+    with pytest.raises(VerificationError) as exc_info:
+        response.verify(server.public_key_bytes(srv.long_term_key))
+    assert exc_info.value.reason == "versions"
 
 
 def test_verify_rejects_vers_missing_response_version() -> None:
