@@ -39,6 +39,8 @@ __all__ = (
     "Tag",
 )
 
+_PATH_HASH_SIZE = 32
+
 
 @dataclass
 class Tag:
@@ -378,7 +380,7 @@ class Response:
     """The certificate used to derive the public key."""
 
     index: int
-    """The index of the server in the Merkle tree."""
+    """The index of the request leaf in the Merkle tree."""
 
     def to_message(self, *, profile: ProtocolProfile) -> Message:
         """Serialize to a Roughtime message for sending."""
@@ -427,7 +429,14 @@ class Response:
             if type != tags.TYPE_RESPONSE:
                 raise PacketError(f"Expected TYPE_RESPONSE, got {type}")
 
-        path = get_by_tag(message.tags, tags.PATH)
+        path = get_by_tag(message.tags, tags.PATH).value
+        hash_count, remainder = divmod(len(path), _PATH_HASH_SIZE)
+        if profile.check_merkle_proof_format and remainder:
+            raise PacketError(f"PATH length must be a multiple of {_PATH_HASH_SIZE} bytes")
+        max_path_hashes = profile.max_path_hashes
+        if max_path_hashes is not None and hash_count > max_path_hashes:
+            raise PacketError(f"PATH contains {hash_count} hashes (max {max_path_hashes})")
+
         srep = get_by_tag(message.tags, tags.SREP)
         cert = get_by_tag(message.tags, tags.CERT)
         indx = get_by_tag(message.tags, tags.INDX)
@@ -442,7 +451,7 @@ class Response:
             signature=sig.value,
             nonce=nonc.value,
             type=type,
-            path=split_into_chunks(path.value, 32),
+            path=split_into_chunks(path, _PATH_HASH_SIZE),
             signed_response=SignedResponse.from_bytes(srep.value, profile=profile),
             certificate=Certificate.from_bytes(cert.value, profile=profile),
             index=unpack_uint32(indx.value, what="INDX"),

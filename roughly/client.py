@@ -298,6 +298,9 @@ class VerifiableResponse(Response):
         return verifiable
 
     def _verify_merkle(self) -> bool:
+        if self._profile.check_merkle_proof_format and self.index >> len(self.path) != 0:
+            return False
+
         raw = self.request if self._profile.leaf_from_request else self.nonce
         h = self._profile.hasher(b"\x00" + raw)
 

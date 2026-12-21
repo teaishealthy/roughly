@@ -107,6 +107,12 @@ class ProtocolProfile:
     sorted_versions: bool
     """True for RFC 10049 and draft >=12: listed versions must be sorted ascending."""
 
+    check_merkle_proof_format: bool = True
+    """Require complete PATH hashes and zero unused INDX bits for IETF Roughtime."""
+
+    max_path_hashes: int | None = None
+    """Maximum number of PATH hashes."""
+
     @property
     def key(self) -> ProfileKey:
         return (self.hasher, self.leaf_from_request)
@@ -130,6 +136,7 @@ class ProtocolProfile:
                 use_mjd=False,
                 cert_times_in_microseconds=False,
                 sorted_versions=True,
+                max_path_hashes=32,
             )
 
         if version == GOOGLE_ROUGHTIME_SENTINEL:
@@ -147,6 +154,7 @@ class ProtocolProfile:
                 use_mjd=False,
                 cert_times_in_microseconds=True,
                 sorted_versions=False,
+                check_merkle_proof_format=False,
             )
 
         if version <= DRAFT_VERSION_ZERO | 7:
@@ -164,6 +172,7 @@ class ProtocolProfile:
                 use_mjd=version == DRAFT_VERSION_ZERO | 7,
                 cert_times_in_microseconds=False,
                 sorted_versions=False,
+                max_path_hashes=32,
             )
 
         if version < DRAFT_VERSION_ZERO | 12:  # draft 8-11
@@ -198,6 +207,7 @@ class ProtocolProfile:
             use_mjd=False,
             cert_times_in_microseconds=False,
             sorted_versions=True,
+            max_path_hashes=32,
         )
 
 

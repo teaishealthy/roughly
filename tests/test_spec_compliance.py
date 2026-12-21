@@ -14,7 +14,9 @@ from roughly.shared import (
     DRAFT_VERSION_ZERO,
     PACKET_SIZE,
     RESPONSE_CONTEXT_STRING,
+    RFC_VERSION,
     ROUGHTIM,
+    VERSIONS_SUPPORTED,
     ProtocolProfile,
     partial_sha512,
 )
@@ -22,7 +24,10 @@ from roughly.shared import (
 DRAFT_15 = DRAFT_VERSION_ZERO | 15
 DRAFT_14 = DRAFT_VERSION_ZERO | 14
 DRAFT_13 = DRAFT_VERSION_ZERO | 13
+DRAFT_12 = DRAFT_VERSION_ZERO | 12
 DRAFT_11 = DRAFT_VERSION_ZERO | 11
+DRAFT_8 = DRAFT_VERSION_ZERO | 8
+DRAFT_7 = DRAFT_VERSION_ZERO | 7
 PROFILE_15 = ProtocolProfile.from_version(DRAFT_15)
 
 if TYPE_CHECKING:
@@ -751,6 +756,27 @@ def test_merkle_index_bits_are_lsb_first() -> None:
         resp.verify(server.public_key_bytes(srv.long_term_key))
 
 
+@pytest.mark.parametrize("batch_size", [1, 2])
+@pytest.mark.parametrize("version", VERSIONS_SUPPORTED)
+def test_verify_rejects_index_bits_beyond_path(batch_size: int, version: int) -> None:
+    srv = make_server(versions=(version,))
+    profile = ProtocolProfile.from_version(version)
+    requests = [
+        make_request(versions=(version,), nonce=os.urandom(profile.nonce_size))
+        for _ in range(batch_size)
+    ]
+    response = server.handle_batch(srv, requests)[-1]
+    assert response is not None
+    resp = client.VerifiableResponse.from_packet(raw=response, request=requests[-1])
+    public_key = server.public_key_bytes(srv.long_term_key)
+    assert resp.verify(public_key)
+
+    resp.index |= 1 << len(resp.path)
+    with pytest.raises(VerificationError) as exc_info:
+        resp.verify(public_key)
+    assert exc_info.value.reason == "merkle"
+
+
 # §5.2.1 / §5.2.6 SIG semantics
 
 
@@ -881,29 +907,40 @@ def test_server_drops_request_with_wrong_nonce_size_for_draft_15() -> None:
     assert server.handle_batch(srv, (raw,)) == [None]
 
 
-# §5.2.4 / §5.2.5 - client must reject responses that violate structural MUSTs in SREP.
+# §5.2.4 / §5.2.5 - client-side structural validation.
 
 
-def test_verify_rejects_path_with_more_than_32_hashes() -> None:
-    """§5.2.4 L662: PATH MUST NOT contain more than 32 hash values.
+def response_with_path_size(version: int, path_size: int) -> tuple[bytes, bytes]:
+    srv = make_server(versions=(version,))
+    profile = ProtocolProfile.from_version(version)
+    raw = make_request(versions=(version,), nonce=bytes(profile.nonce_size))
+    packet = Packet.from_bytes(roundtrip(srv, raw))
+    replace_tag(packet.message, tags.PATH, bytes(path_size))
+    return raw, remake_packet(packet.message, profile=profile)
 
-    Counterpart to test_response_path_at_most_32_hashes.
-    """
-    srv = make_server()
-    raw = make_request()
-    response = roundtrip(srv, raw)
 
-    packet = Packet.from_bytes(response)
-    path_tag = get_tag(packet.message, tags.PATH)
-    path_tag.value = os.urandom(33 * 32)
-    tampered = remake_packet(packet.message)
+@pytest.mark.parametrize("version", VERSIONS_SUPPORTED)
+def test_parse_rejects_partial_path_hash(version: int) -> None:
+    request, response = response_with_path_size(version, 36)
 
-    def _parse_and_verify() -> None:
-        resp = client.VerifiableResponse.from_packet(raw=tampered, request=raw)
-        resp.verify(server.public_key_bytes(srv.long_term_key))
+    with pytest.raises(PacketError, match="PATH length must be a multiple of 32 bytes"):
+        client.VerifiableResponse.from_packet(raw=response, request=request)
 
-    with pytest.raises((PacketError, VerificationError)):
-        _parse_and_verify()
+
+@pytest.mark.parametrize("hash_count", [32, 33])
+@pytest.mark.parametrize(
+    ("version", "capped"),
+    [(DRAFT_7, True), (DRAFT_8, False), (DRAFT_11, False), (DRAFT_12, True), (RFC_VERSION, True)],
+)
+def test_parse_applies_profile_path_hash_limit(hash_count: int, version: int, capped: bool) -> None:
+    request, response = response_with_path_size(version, hash_count * 32)
+
+    if capped and hash_count > 32:
+        with pytest.raises(PacketError, match=r"PATH contains 33 hashes \(max 32\)"):
+            client.VerifiableResponse.from_packet(raw=response, request=request)
+    else:
+        parsed = client.VerifiableResponse.from_packet(raw=response, request=request)
+        assert len(parsed.path) == hash_count
 
 
 def test_verify_rejects_zero_radius() -> None:
