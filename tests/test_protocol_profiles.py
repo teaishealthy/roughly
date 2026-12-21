@@ -1,10 +1,12 @@
 from dataclasses import replace
+from unittest.mock import patch
 
 import pytest
+from cryptography.exceptions import InvalidSignature
 
 from roughly import client, server, tags
 from roughly.errors import PacketError, VerificationError
-from roughly.models import Packet
+from roughly.models import Packet, SignedResponse
 from roughly.shared import (
     DRAFT_VERSION_ZERO,
     GOOGLE_ROUGHTIME_SENTINEL,
@@ -111,3 +113,46 @@ def test_rfc_version_grease_uses_response_context() -> None:
         get_by_tag(message.tags, tags.SIG).value,
         b"Roughtime v1 response signature\x00" + get_by_tag(message.tags, tags.SREP).value,
     )
+
+
+@pytest.mark.parametrize("time_first", [True, False])
+def test_rfc_combined_grease_never_signs_incorrect_time(*, time_first: bool) -> None:
+    srv, _raw, response = rfc_response(batched=True)
+    message = Packet.from_bytes(response).message
+    profile = ProtocolProfile.from_version(1)
+    chosen = [server.grease_change_time, server.grease_change_version]
+    if not time_first:
+        chosen.reverse()
+
+    with (
+        patch.object(server.random, "sample", return_value=chosen),
+        # Both 42 and 43 are valid draws for either the version or the timestamp.
+        patch.object(server.random, "randint", side_effect=[2, 42, 43]),
+    ):
+        greased = server.grease_message(srv, profile, message)
+
+    raw_srep = get_by_tag(greased.tags, tags.SREP).value
+    srep = SignedResponse.from_bytes(raw_srep, profile=profile)
+    assert srep.midpoint in (42, 43)
+    assert srep.version not in srv.versions
+    # Check the signature directly, since the client also rejects the unsupported version.
+    with pytest.raises(InvalidSignature):
+        srv.delegated_key.public_key().verify(
+            get_by_tag(greased.tags, tags.SIG).value, profile.response_context + raw_srep
+        )
+
+
+def test_rfc_tag_grease_cannot_remove_the_new_tag() -> None:
+    srv, _raw, response = rfc_response(batched=True)
+    message = Packet.from_bytes(response).message
+    chosen = [server.grease_add_undefined_tag, server.grease_remove_random_tag]
+    with (
+        patch.object(server.random, "sample", return_value=chosen),
+        patch.object(server.random, "choices", return_value=list(b"YYYY")),
+        patch.object(server.random, "choice", side_effect=lambda items: items[-1]),
+    ):
+        greased = server.grease_message(srv, ProtocolProfile.from_version(1), message)
+
+    tag_ids = {tag.tag for tag in greased.tags}
+    assert tags.INDX not in tag_ids
+    assert tags.name_to_tag("YYYY") in tag_ids

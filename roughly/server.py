@@ -113,7 +113,7 @@ def grease_change_time(
     profile: ProtocolProfile,
     message: Message,
 ) -> Message:
-    # draft-16 §7: incorrect times must be paired with an invalid signature.
+    # Leave the original signature in place so the changed SREP fails verification.
     srep_raw = pop_by_tag(message.tags, tags.SREP)
     srep = SignedResponse.from_bytes(srep_raw.value, profile=profile)
 
@@ -125,10 +125,10 @@ def grease_change_time(
 
 
 GREASERS: list[Callable[[Server, ProtocolProfile, Message], Message]] = [
-    grease_add_undefined_tag,
-    grease_remove_random_tag,
-    grease_change_time,
     grease_change_version,
+    grease_change_time,
+    grease_remove_random_tag,
+    grease_add_undefined_tag,
 ]
 
 
@@ -137,7 +137,9 @@ def grease_message(server: Server, profile: ProtocolProfile, message: Message) -
     chosen = random.sample(GREASERS, count)
 
     applied = 0
-    for greaser in chosen:
+    for greaser in GREASERS:
+        if greaser not in chosen:
+            continue
         snapshot = copy.deepcopy(message)
         try:
             greaser(server, profile, message)
