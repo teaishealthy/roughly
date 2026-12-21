@@ -130,7 +130,7 @@ def ecosystem() -> None:
 
 async def _ecosystem_state(ecosystem_path: Path) -> None:
     ecosystem = roughly.ecosystem.load_ecosystem(ecosystem_path)
-    selected_servers = await roughly.ecosystem.pick_servers(ecosystem)
+    selected_servers = await roughly.ecosystem.reachable_servers(ecosystem)
 
     click.echo(
         f"Out of {len(ecosystem)} servers, {len(selected_servers)} yielded proper responses."
@@ -183,6 +183,17 @@ def state(ecosystem_path: Path) -> None:
     asyncio.run(_ecosystem_state(ecosystem_path))
 
 
+async def _measure(
+    ecosystem: list[roughly.ecosystem.Server],
+) -> roughly.ecosystem.MalfeasanceReport:
+    selected_servers = await roughly.ecosystem.pick_servers(ecosystem)
+    click.echo("Selected servers for malfeasance testing:")
+    for server in selected_servers:
+        click.echo(f"- {server.name}")
+    responses = await roughly.ecosystem.query_servers(selected_servers)
+    return roughly.ecosystem.malfeasance_report(responses)
+
+
 async def _malfeasance_test(
     ecosystem_path: Path,
     always_write: bool = False,
@@ -190,24 +201,22 @@ async def _malfeasance_test(
 ) -> None:
     report_location = report_location or Path("malfeasance_report.json")
     ecosystem = roughly.ecosystem.load_ecosystem(ecosystem_path)
-    selected_servers = await roughly.ecosystem.pick_servers(ecosystem)
-    click.echo("Selected servers for malfeasance testing:")
-    for server in selected_servers:
-        click.echo(f"- {server.name}")
-    responses = await roughly.ecosystem.query_servers(selected_servers)
-    report = roughly.ecosystem.malfeasance_report(responses, selected_servers)
-
-    if had_malfeasance := roughly.ecosystem.confirm_malfeasance(report):
-        click.echo(f"Malfeasance detected. Writing report to '{report_location}'.")
+    report = await _measure(ecosystem)
+    detected = roughly.ecosystem.confirm_malfeasance(report)
+    click.echo("Malfeasance detected." if detected else "No malfeasance detected.")
+    if detected or always_write:
         with report_location.open("w", encoding="utf-8") as f:
             json.dump(report, f, indent=2)
-    else:
-        click.echo("No malfeasance detected.")
+        click.echo(f"Report saved to '{report_location}'.")
 
-    if not had_malfeasance and always_write:
-        with report_location.open("w", encoding="utf-8") as f:
-            json.dump(report, f, indent=2)
-        click.echo(f"Report saved to '{report_location}' (no malfeasance detected).")
+    if detected:
+        click.echo("Repeating the measurement.")
+        await asyncio.sleep(1)
+        follow_up = await _measure(ecosystem)
+        if roughly.ecosystem.confirm_malfeasance(follow_up):
+            click.echo("The second measurement also detected malfeasance.")
+        else:
+            click.echo("The second measurement was consistent.")
 
 
 @ecosystem.command()
@@ -229,13 +238,16 @@ async def _malfeasance_test(
 )
 def malfeasance(always_write: bool, report_location: Path | None, ecosystem_path: Path) -> None:
     """Run a malfeasance test on the Roughtime ecosystem."""
-    asyncio.run(
-        _malfeasance_test(
-            always_write=always_write,
-            report_location=report_location,
-            ecosystem_path=ecosystem_path,
+    try:
+        asyncio.run(
+            _malfeasance_test(
+                always_write=always_write,
+                report_location=report_location,
+                ecosystem_path=ecosystem_path,
+            )
         )
-    )
+    except roughly.errors.RoughtimeError as exc:
+        raise click.ClickException(str(exc)) from exc
 
 
 @cli.group()

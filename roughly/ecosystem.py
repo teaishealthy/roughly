@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import itertools
 import json
 import logging
 import os
 from dataclasses import dataclass
+from random import SystemRandom
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 
 from roughly.client import VerifiableResponse, send_request
@@ -30,6 +30,8 @@ VERSION_LOOKUP: dict[str, int] = {
 }
 
 logger = logging.getLogger(__name__)
+
+MIN_SERVERS = 3
 
 
 class BadReport(RoughtimeError):  # noqa: N818
@@ -96,6 +98,9 @@ class Server:
         }
 
 
+type QueryResult = tuple[Server, VerifiableResponse, bytes]
+
+
 def load_ecosystem(path: Path) -> list[Server]:
     with path.open("r", encoding="utf-8") as f:
         data = json.load(f)
@@ -104,7 +109,7 @@ def load_ecosystem(path: Path) -> list[Server]:
 
 
 async def _query_server(
-    server: Server, *, timeout: float
+    server: Server, *, timeout: float, nonce: bytes | None = None
 ) -> tuple[Server, VerifiableResponse | None]:
     logger.debug(
         "Querying server %s at addresses: %s",
@@ -113,130 +118,95 @@ async def _query_server(
     )
 
     for addr in server.addresses:
-        host, port_str = addr.address.rsplit(":", 1)
-        port = int(port_str)
+        if addr.protocol != "udp":
+            continue
         try:
+            host, port_str = addr.address.rsplit(":", 1)
             async with asyncio.timeout(timeout):
                 response = await send_request(
-                    host,
-                    port,
+                    host.removeprefix("[").removesuffix("]"),
+                    int(port_str),
                     server.public_key,
+                    nonce=nonce,
                     versions=(server.version,),
                 )
                 return server, response
-        except Exception:
+        except (OSError, RoughtimeError, ValueError, OverflowError):
             logger.exception("Failed to query server %s at address %s", server.name, addr.address)
-            continue
 
     return server, None
 
 
+async def reachable_servers(servers: Collection[Server], *, timeout: float = 1.0) -> list[Server]:
+    """Return all servers that answered a verified reachability probe."""
+    results = await asyncio.gather(*(_query_server(s, timeout=timeout) for s in servers))
+    return [server for server, response in results if response is not None]
+
+
 async def pick_servers(servers: Collection[Server], *, timeout: float = 1.0) -> list[Server]:
-    """Pick candidates for an ecosystem query.
-
-    Args:
-        servers (Collection[Server]): The servers to pick from.
-        timeout (float, optional): The timeout for each server query. Defaults to 1.0.
-
-    Returns:
-        list[Server]: The selected servers for the query
-    """
-    tasks: list[asyncio.Task[tuple[Server, VerifiableResponse | None]]] = []
-    for server in servers:
-        tasks.append(asyncio.create_task(_query_server(server, timeout=timeout)))  # noqa: PERF401
-
-    results: list[tuple[Server, VerifiableResponse | None]] = await asyncio.gather(*tasks)
-
-    successful_servers: list[Server] = []
-    for server, response in results:
-        if response is not None:
-            successful_servers.append(server)
-
-    logger.debug("Picked %d/%d servers for query", len(successful_servers), len(servers))
-
-    return successful_servers
+    """Randomly select three reachable servers with distinct long-term keys."""
+    reachable = await reachable_servers(servers, timeout=timeout)
+    candidates = {server.public_key: server for server in reachable}
+    if len(candidates) < MIN_SERVERS:
+        raise RoughtimeError(
+            "A measurement requires at least three reachable servers with distinct keys"
+        )
+    return SystemRandom().sample(list(candidates.values()), MIN_SERVERS)
 
 
-async def query_servers(servers: Collection[Server]) -> list[tuple[VerifiableResponse, bytes]]:
-    """Query multiple Roughtime servers for a measurement sequence.
+async def query_servers(servers: Collection[Server]) -> list[QueryResult]:
+    """Query the selected servers twice in order, chaining nonces across both passes.
 
     Args:
         servers (Collection[Server]): The servers to query.
 
     Raises:
-        RoughtimeError: If querying any server fails.
+        RoughtimeError: If fewer than three distinct keys are supplied or a query fails.
 
     Returns:
-        list[tuple[VerifiableResponse, bytes]]: The responses and random bytes used for each query.
+        list[QueryResult]: A list of (server, response, rand) tuples in query order.
+            rand is the 32-byte value used to generate the request nonce.
     """
-    logger.debug("Querying %d servers for measurement sequence", len(servers))
+    sequence = tuple(servers)
+    if len({s.public_key for s in sequence}) < MIN_SERVERS:
+        raise RoughtimeError("A measurement requires at least three servers with distinct keys")
 
-    responses: list[tuple[VerifiableResponse, bytes]] = []
-    rand = os.urandom(32)
-    nonce = rand
-
-    for server in servers:
-        for addr in server.addresses:
-            host, port_str = addr.address.rsplit(":", 1)
-            port = int(port_str)
-            try:
-                async with asyncio.timeout(5.0):
-                    response = await send_request(
-                        host,
-                        port,
-                        server.public_key,
-                        nonce=nonce,
-                        versions=(server.version,),
-                    )
-                    responses.append((response, rand))
-
-                    rand = os.urandom(32)
-                    nonce = partial_sha512(response.raw + rand)
-
-            except Exception as e:
-                raise RoughtimeError(f"Failed to query {host} at {addr.address}") from e
+    responses: list[QueryResult] = []
+    previous: VerifiableResponse | None = None
+    for server in sequence * 2:
+        rand = os.urandom(32)
+        nonce = partial_sha512(previous.raw + rand) if previous is not None else rand
+        _, response = await _query_server(server, timeout=5.0, nonce=nonce)
+        if response is None:
+            raise RoughtimeError(f"Failed to query {server.name}")
+        responses.append((server, response, rand))
+        previous = response
     return responses
 
 
-def responses_consistent(
-    responses: Iterable[tuple[VerifiableResponse, bytes]],
-) -> bool:
-    """Check whether a set of Roughtime responses are consistent with each other.
-    Only checks if the time intervals overlap.
+def responses_consistent(responses: Iterable[QueryResult]) -> bool:
+    """Check the causal ordering of results returned by query_servers."""
+    return _causally_ordered(response for _, response, _ in responses)
 
-    Args:
-        responses (Iterable[tuple[VerifiableResponse, bytes]]): The responses to check.
 
-    Returns:
-        bool: Whether the responses are consistent.
-    """  # noqa: D205
-    for (resp1, _), (resp2, _) in itertools.combinations(responses, 2):
-        midp1 = resp1.signed_response.midpoint
-        radi1 = resp1.signed_response.radius
-
-        midp2 = resp2.signed_response.midpoint
-        radi2 = resp2.signed_response.radius
-
-        if abs(midp1 - midp2) > (radi1 + radi2):
+def _causally_ordered(responses: Iterable[VerifiableResponse]) -> bool:
+    latest_lower_bound: int | None = None
+    for response in responses:
+        srep = response.signed_response
+        # Comparing against the greatest earlier lower bound covers all earlier responses.
+        if latest_lower_bound is not None and latest_lower_bound > srep.midpoint + srep.radius:
             return False
+        lower_bound = srep.midpoint - srep.radius
+        if latest_lower_bound is None or lower_bound > latest_lower_bound:
+            latest_lower_bound = lower_bound
 
     return True
 
 
-def malfeasance_report(
-    responses: Iterable[tuple[VerifiableResponse, bytes]], servers: Iterable[Server]
-) -> MalfeasanceReport:
-    """Generate a malfeasance report from server responses. Does not check for malfeasance itself.
-
-    Args:
-        responses (Iterable[tuple[VerifiableResponse, bytes]]): The responses from the servers.
-        servers (Iterable[Server]): The servers that were queried.
-
-    Returns:
-        MalfeasanceReport: The generated malfeasance report.
-    """
+def malfeasance_report(responses: Iterable[QueryResult]) -> MalfeasanceReport:
+    """Serialize query results in receipt order without checking for malfeasance."""
     entries: list[MalfeasanceResponse] = []
-    for server, (response, rand) in zip(servers, responses, strict=True):
+    for server, response, rand in responses:
         entries.append(
             {
                 "rand": base64.b64encode(rand).decode("utf-8"),
@@ -262,12 +232,14 @@ def confirm_malfeasance(
     Returns:
         bool: Whether the malfeasance report indicates inconsistent responses.
     """
-    responses: list[tuple[VerifiableResponse, bytes]] = []
+    responses: list[VerifiableResponse] = []
 
     for index, entry in enumerate(report["responses"]):
         if index and "rand" not in entry:
             raise BadReport("Missing rand in malfeasance report")
         rand = base64.b64decode(entry.get("rand", ""))
+        if "rand" in entry and len(rand) != 32:  # noqa: PLR2004
+            raise BadReport("Invalid rand length in malfeasance report")
         request = base64.b64decode(entry["request"])
         response_bytes = base64.b64decode(entry["response"])
         public_key = base64.b64decode(entry["publicKey"])
@@ -282,14 +254,8 @@ def confirm_malfeasance(
         except VerificationError as e:
             raise BadReport("Invalid signature in malfeasance report") from e
 
-        responses.append((response, rand))
-
-    for idx, (current_response, current_rand) in enumerate(responses[1:], start=1):
-        previous_response, _ = responses[idx - 1]
-
-        expected_nonce = partial_sha512(previous_response.raw + current_rand)
-
-        if current_response.nonce != expected_nonce:
+        if responses and response.nonce != partial_sha512(responses[-1].raw + rand):
             raise BadReport("Invalid nonce chaining in malfeasance report")
+        responses.append(response)
 
-    return not responses_consistent(responses)
+    return not _causally_ordered(responses)

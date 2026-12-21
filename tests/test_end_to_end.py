@@ -1,74 +1,147 @@
+from __future__ import annotations
+
 import base64
 import contextlib
-from collections.abc import AsyncGenerator
+import hashlib
+from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
 
 import pytest
 
-import roughly.client
-import roughly.ecosystem
-import roughly.server
+from roughly import client, ecosystem, server
+from roughly.errors import RoughtimeError
+from roughly.shared import RFC_VERSION
 
-ROUGHLY_PRIVATE_KEY = base64.b64decode("Yhy96f0LvaDI9KSSYs5RMSs1+gPw3EkQeXPU/UBV5es=")
-SERVER = roughly.ecosystem.Server.from_dict(
-    {
-        "name": "localhost",
-        "version": max(roughly.server.CLIENT_VERSIONS_SUPPORTED),
-        "publicKeyType": "ed25519",
-        "publicKey": "eEBQPwhCxHJ2nJNra33/dGOuUx4VxUFwwROiw4RQ67Q=",
-        "addresses": [{"protocol": "udp", "address": "127.0.0.1:2002"}],
-    }
-)
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
 
 
 @contextlib.asynccontextmanager
-async def run_server() -> AsyncGenerator[None, None]:
-    server = roughly.server.Server.create(private_key=ROUGHLY_PRIVATE_KEY)
-
-    transport = await roughly.server._start_server(  # pyright: ignore[reportPrivateUsage]
-        lambda: roughly.server.UDPHandler(server), host="127.0.0.1", port=2002
+async def run_server() -> AsyncIterator[ecosystem.Server]:
+    config = server.Server.create()
+    transport = await server._start_server(
+        lambda: server.UDPHandler(config), host="127.0.0.1", port=0
     )
-
+    host, port = transport.get_extra_info("sockname")
     try:
-        yield
+        yield ecosystem.Server(
+            name=f"localhost-{port}",
+            version=RFC_VERSION,
+            public_key_type="ed25519",
+            public_key=server.public_key_bytes(config.long_term_key),
+            addresses=[ecosystem.Address("udp", f"{host}:{port}")],
+        )
     finally:
         transport.close()
 
 
 @pytest.mark.asyncio
 async def test_server_and_client() -> None:
-    async with run_server():
-        await roughly.client.send_request("127.0.0.1", 2002, SERVER.public_key)
+    async with run_server() as target:
+        host, port = target.addresses[0].address.split(":")
+        await client.send_request(host, int(port), target.public_key)
 
 
 @pytest.mark.asyncio
 async def test_ecosystem() -> None:
-    async with run_server():
-        selected_servers = await roughly.ecosystem.pick_servers([SERVER])
-        responses = await roughly.ecosystem.query_servers(selected_servers)
-        report = roughly.ecosystem.malfeasance_report(responses, selected_servers)
+    async with contextlib.AsyncExitStack() as stack:
+        candidates = [await stack.enter_async_context(run_server()) for _ in range(4)]
+        selected = await ecosystem.pick_servers([*candidates, candidates[0]])
+        assert len(selected) == len({s.public_key for s in selected}) == 3
+        responses = await ecosystem.query_servers(selected)
+        assert len(responses) == 6
+        assert [target for target, _, _ in responses] == selected * 2
+        assert len({rand for _, _, rand in responses}) == 6
+        previous = None
+        for target, response, rand in responses:
+            assert response.verify(target.public_key)
+            assert len(rand) == 32
+            expected = (
+                rand if previous is None else hashlib.sha512(previous.raw + rand).digest()[:32]
+            )
+            assert response.nonce == expected
+            previous = response
+        report = ecosystem.malfeasance_report(responses)
+        assert not ecosystem.confirm_malfeasance(report)
 
-        if roughly.ecosystem.confirm_malfeasance(report):
-            raise RuntimeError("Malfeasance confirmed in test_ecosystem")
+
+@pytest.mark.asyncio
+async def test_measurement_requires_three_distinct_keys() -> None:
+    async with run_server() as target:
+        with pytest.raises(RoughtimeError, match="three reachable servers"):
+            await ecosystem.pick_servers([target] * 3)
+        with pytest.raises(RoughtimeError, match="three servers"):
+            await ecosystem.query_servers([target] * 3)
+
+
+@pytest.mark.asyncio
+async def test_addresses_are_alternatives_and_failed_measurements_abort() -> None:
+    async with contextlib.AsyncExitStack() as stack:
+        servers = [await stack.enter_async_context(run_server()) for _ in range(3)]
+        target = servers[0]
+        address = target.addresses[0]
+        target.addresses = [ecosystem.Address("udp", "invalid"), address, address]
+        with patch.object(ecosystem, "send_request", wraps=client.send_request) as send:
+            responses = await ecosystem.query_servers(servers)
+        assert send.await_count == len(responses) == 6
+
+        with (
+            patch.object(ecosystem, "send_request", side_effect=TimeoutError),
+            pytest.raises(RoughtimeError, match="Failed to query"),
+        ):
+            await ecosystem.query_servers(servers)
 
 
 @pytest.mark.asyncio
 async def test_malfeasance_report_format_and_optional_first_rand() -> None:
-    async with run_server():
-        servers = [SERVER, SERVER]
-        responses = await roughly.ecosystem.query_servers(servers)
-        report = roughly.ecosystem.malfeasance_report(responses, servers)
+    async with contextlib.AsyncExitStack() as stack:
+        servers = [await stack.enter_async_context(run_server()) for _ in range(3)]
+        responses = await ecosystem.query_servers(servers)
+        report = ecosystem.malfeasance_report(iter(responses))
 
         assert set(report) == {"responses"}
-        assert len(report["responses"]) == 2
-        for entry, (response, rand) in zip(report["responses"], responses, strict=True):
+        assert len(report["responses"]) == 6
+        for entry, (target, response, rand) in zip(report["responses"], responses, strict=True):
             assert set(entry) == {"rand", "publicKey", "request", "response"}
             assert base64.b64decode(entry["rand"]) == rand
-            assert base64.b64decode(entry["publicKey"]) == SERVER.public_key
+            assert base64.b64decode(entry["publicKey"]) == target.public_key
             assert base64.b64decode(entry["request"]) == response.request
             assert base64.b64decode(entry["response"]) == response.raw
 
         del report["responses"][0]["rand"]
-        assert not roughly.ecosystem.confirm_malfeasance(report)
+        assert not ecosystem.confirm_malfeasance(report)
+        report["responses"][1]["rand"] = report["responses"][2]["rand"]
+        with pytest.raises(ecosystem.BadReport, match="Invalid nonce chaining"):
+            ecosystem.confirm_malfeasance(report)
+        report["responses"][1]["rand"] = ""
+        with pytest.raises(ecosystem.BadReport, match="Invalid rand length"):
+            ecosystem.confirm_malfeasance(report)
         del report["responses"][1]["rand"]
-        with pytest.raises(roughly.ecosystem.BadReport, match="Missing rand"):
-            roughly.ecosystem.confirm_malfeasance(report)
+        with pytest.raises(ecosystem.BadReport, match="Missing rand"):
+            ecosystem.confirm_malfeasance(report)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("offsets", "detected"),
+    [
+        ((1, 3, 5, 7, 9, 11), False),  # Advancing time, disjoint first and last intervals.
+        ((7, 4, 1, 4, 7, 10), False),  # Earlier lower bound equals later upper bound.
+        ((8, 5, 2, 1, 4, 7), True),  # Only a non-adjacent pair across passes disagrees.
+    ],
+)
+async def test_signed_causal_order(offsets: tuple[int, ...], *, detected: bool) -> None:
+    async with contextlib.AsyncExitStack() as stack:
+        servers = [await stack.enter_async_context(run_server()) for _ in range(3)]
+        start = server.Server.get_time()
+        readings = iter(offsets)
+
+        async def query_at_time(*args: Any, **kwargs: Any) -> client.VerifiableResponse:
+            with patch.object(server.Server, "get_time", return_value=start + next(readings)):
+                return await client.send_request(*args, **kwargs)
+
+        with patch.object(ecosystem, "send_request", query_at_time):
+            responses = await ecosystem.query_servers(servers)
+        assert ecosystem.responses_consistent(iter(responses)) is not detected
+        report = ecosystem.malfeasance_report(responses)
+        assert ecosystem.confirm_malfeasance(report) is detected

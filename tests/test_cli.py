@@ -8,7 +8,7 @@ import logging
 import socket
 import threading
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import pytest
@@ -16,6 +16,7 @@ from click.testing import CliRunner
 
 import roughly.cli
 import roughly.client
+import roughly.ecosystem
 import roughly.errors
 import roughly.server
 
@@ -33,13 +34,13 @@ def _find_free_udp_port() -> int:
 
 
 @contextlib.contextmanager
-def background_server(port: int) -> Iterator[None]:
+def background_server(port: int, private_key: bytes = ROUGHLY_PRIVATE_KEY) -> Iterator[None]:
     ready = threading.Event()
     loop = asyncio.new_event_loop()
     stop = asyncio.Event()
 
     async def main() -> None:
-        server = roughly.server.Server.create(private_key=ROUGHLY_PRIVATE_KEY)
+        server = roughly.server.Server.create(private_key=private_key)
         transport = await roughly.server._start_server(  # pyright: ignore[reportPrivateUsage]
             lambda: roughly.server.UDPHandler(server),
             host="127.0.0.1",
@@ -219,45 +220,65 @@ def test_server_keygen_accepts_overwrite(runner: CliRunner) -> None:
         assert new_contents.startswith("ROUGHLY_PRIVATE_KEY=")
 
 
-def _write_ecosystem(path: Path, port: int) -> None:
-    data = cast(
-        Any,
+def _write_ecosystem(path: Path, endpoints: list[tuple[int, str]]) -> None:
+    servers = [
         {
-            "servers": [
-                {
-                    "name": "localhost",
-                    "version": max(roughly.server.CLIENT_VERSIONS_SUPPORTED),
-                    "publicKeyType": "ed25519",
-                    "publicKey": ROUGHLY_PUBLIC_KEY_B64,
-                    "addresses": [{"protocol": "udp", "address": f"127.0.0.1:{port}"}],
-                }
-            ]
-        },
-    )
-    path.write_text(json.dumps(data), encoding="utf-8")
+            "name": f"localhost-{port}",
+            "version": 1,
+            "publicKeyType": "ed25519",
+            "publicKey": key,
+            "addresses": [{"protocol": "udp", "address": f"127.0.0.1:{port}"}],
+        }
+        for port, key in endpoints
+    ]
+    path.write_text(json.dumps({"servers": servers}), encoding="utf-8")
+
+
+@pytest.fixture
+def endpoints() -> Iterator[list[tuple[int, str]]]:
+    servers = []
+    with contextlib.ExitStack() as stack:
+        for _ in range(3):
+            key = roughly.server.generate_key()
+            port = _find_free_udp_port()
+            stack.enter_context(background_server(port, key.private_bytes_raw()))
+            servers.append((port, base64.b64encode(roughly.server.public_key_bytes(key)).decode()))
+        yield servers
 
 
 def test_ecosystem_state(runner: CliRunner, server_port: int) -> None:
     with runner.isolated_filesystem():
-        _write_ecosystem(Path("ecosystem.json"), server_port)
+        _write_ecosystem(Path("ecosystem.json"), [(server_port, ROUGHLY_PUBLIC_KEY_B64)])
         result = runner.invoke(roughly.cli.cli, ["ecosystem", "state"])
         assert result.exit_code == 0, result.output
         assert "Available servers:" in result.output
         assert "localhost" in result.output
 
 
-def test_ecosystem_malfeasance_clean(runner: CliRunner, server_port: int) -> None:
+def test_ecosystem_malfeasance_insufficient_servers(runner: CliRunner, server_port: int) -> None:
     with runner.isolated_filesystem():
-        _write_ecosystem(Path("ecosystem.json"), server_port)
+        _write_ecosystem(Path("ecosystem.json"), [(server_port, ROUGHLY_PUBLIC_KEY_B64)])
+        result = runner.invoke(roughly.cli.cli, ["ecosystem", "malfeasance", "--always-write"])
+        assert result.exit_code == 1
+        assert "at least three reachable servers" in result.output
+        assert "No malfeasance detected" not in result.output
+        assert not Path("malfeasance_report.json").exists()
+
+
+def test_ecosystem_malfeasance_clean(runner: CliRunner, endpoints: list[tuple[int, str]]) -> None:
+    with runner.isolated_filesystem():
+        _write_ecosystem(Path("ecosystem.json"), endpoints)
         result = runner.invoke(roughly.cli.cli, ["ecosystem", "malfeasance"])
         assert result.exit_code == 0, result.output
         assert "No malfeasance detected." in result.output
         assert not Path("malfeasance_report.json").exists()
 
 
-def test_ecosystem_malfeasance_always_write(runner: CliRunner, server_port: int) -> None:
+def test_ecosystem_malfeasance_always_write(
+    runner: CliRunner, endpoints: list[tuple[int, str]]
+) -> None:
     with runner.isolated_filesystem():
-        _write_ecosystem(Path("ecosystem.json"), server_port)
+        _write_ecosystem(Path("ecosystem.json"), endpoints)
         result = runner.invoke(
             roughly.cli.cli,
             ["ecosystem", "malfeasance", "--always-write"],
@@ -267,5 +288,24 @@ def test_ecosystem_malfeasance_always_write(runner: CliRunner, server_port: int)
         assert report_path.exists()
         report = json.loads(report_path.read_text(encoding="utf-8"))
         assert set(report) == {"responses"}
-        assert len(report["responses"]) == 1
+        assert len(report["responses"]) == 6
         assert set(report["responses"][0]) == {"rand", "publicKey", "request", "response"}
+        assert not roughly.ecosystem.confirm_malfeasance(report)
+
+
+def test_malfeasance_repeats_once_and_preserves_first_report(runner: CliRunner) -> None:
+    first = {"responses": [{"request": "first"}]}
+    second = {"responses": [{"request": "second"}]}
+    with (
+        runner.isolated_filesystem(),
+        patch.object(roughly.cli, "_measure", side_effect=[first, second]) as measure,
+        patch.object(roughly.ecosystem, "confirm_malfeasance", side_effect=[True, False]),
+        patch.object(asyncio, "sleep"),
+    ):
+        _write_ecosystem(Path("ecosystem.json"), [])
+        result = runner.invoke(roughly.cli.cli, ["ecosystem", "malfeasance"])
+        assert result.exit_code == 0, result.output
+        assert "Malfeasance detected." in result.output
+        assert "second measurement was consistent" in result.output
+        assert measure.await_count == 2
+        assert json.loads(Path("malfeasance_report.json").read_text(encoding="utf-8")) == first

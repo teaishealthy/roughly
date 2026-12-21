@@ -116,7 +116,7 @@ from roughly.ecosystem import (
 ecosystem = load_ecosystem(Path("ecosystem.json"))
 selected_servers = await pick_servers(ecosystem)
 responses = await query_servers(selected_servers)
-report = malfeasance_report(responses, selected_servers)
+report = malfeasance_report(responses)
 
 if confirm_malfeasance(report):
     print("something scary is going on!")
@@ -124,7 +124,7 @@ if confirm_malfeasance(report):
         json.dump(report, f, indent=2)
 ```
 
-`pick_servers` filters down to servers that are actually reachable right now. `query_servers` returns one `(VerifiableResponse, raw_bytes)` per server. `confirm_malfeasance` returns true when the responses can't all be true at the same time.
+`pick_servers` randomly picks three reachable servers with distinct keys. `query_servers` queries them twice in the same order and returns one `(server, response, rand)` tuple per query. `confirm_malfeasance` returns true when the reported times can't be correct in the order received.
 
 #### Running a server
 
