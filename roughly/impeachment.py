@@ -132,11 +132,9 @@ def decide(
     if candidates:
         best = candidates[0]
         unique = len(candidates) == 1 or len(best) < len(candidates[1])
-
-        targets: Candidate = frozenset()
         if unique:
-            targets = best
-        return Verdict(targets, unresolved=len(uncovered), candidates=candidates)
+            return Verdict(best, candidates=candidates)
+        return Verdict(frozenset(), unresolved=len(uncovered), candidates=candidates)
 
     targets = forced
     # Independent components have independent minima. A tie in any one ties the verdict.
