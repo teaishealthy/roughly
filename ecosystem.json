@@ -157,7 +157,43 @@
       ]
     },
     {
-      "name": "us.ntp.inutile.pro",
+      "name": "inutile#fr.ntp.inutile.pro",
+      "version": 2147483660,
+      "publicKeyType": "ed25519",
+      "publicKey": "caVakKYAW26s2mDSfY21nI1ctN/w3kPBL8oGRAqLxRg=",
+      "addresses": [
+        {
+          "protocol": "udp",
+          "address": "fr.ntp.inutile.pro:2002"
+        }
+      ]
+    },
+    {
+      "name": "inutile#es.ntp.inutile.pro",
+      "version": 2147483660,
+      "publicKeyType": "ed25519",
+      "publicKey": "/z+14WcSjMU4evfyQoMKU8GGa5KSF9sW69tu3c+KBXs=",
+      "addresses": [
+        {
+          "protocol": "udp",
+          "address": "es.ntp.inutile.pro:2002"
+        }
+      ]
+    },
+    {
+      "name": "inutile#uk.ntp.inutile.pro",
+      "version": 2147483660,
+      "publicKeyType": "ed25519",
+      "publicKey": "bUjS5xMA6FBRQzhriEs71uyQu0+JDf/TeZ0IFNTdJZ0=",
+      "addresses": [
+        {
+          "protocol": "udp",
+          "address": "uk.ntp.inutile.pro:2002"
+        }
+      ]
+    },
+    {
+      "name": "inutile#us.ntp.inutile.pro",
       "version": 2147483660,
       "publicKeyType": "ed25519",
       "publicKey": "V7hnCRDc7iR2uv0VrmGu37Yn3ovdHjcDW8oiFGC7hh4=",
