@@ -47,8 +47,8 @@ The default Roughtime port is 5319. This example explicitly uses the server's co
 Or run ecosystem queries (assuming you have an `ecosystem.json` file):
 
 ```bash
-roughly ecosystem malfeasance
-roughly ecosystem state
+roughly measure
+roughly status
 ```
 
 #### Running a server
@@ -58,22 +58,22 @@ You can also run your own Roughtime server using `roughly`.
 First, generate a keypair:
 
 ```bash
-roughly server keygen
+roughly keygen
 ```
 This will output a .env file containing the server's private key.
 
 You can then run the server like so:
 
 ```bash
-ROUGHLY_PRIVATE_KEY="your_private_key_here" roughly -v server run
+ROUGHLY_PRIVATE_KEY="your_private_key_here" roughly -v serve
 ```
 
 By default, the server will bind to `0.0.0.0:5319`. You can change this using the `--host` and `--port` flags.
 I recommend running the server with verbose logging enabled (`-v`), so you can see incoming requests and debug any issues.
 Additionally you might want to consider turning off response greasing while testing using the `--no-grease` flag.
 
-Every `server run` option can also be set through an environment variable, named after
-the flag with a `ROUGHLY_` prefix. Check `roughly server run --help` for more information.
+Every `serve` option can also be set through an environment variable, named after
+the flag with a `ROUGHLY_` prefix. Check `roughly serve --help` for more information.
 
 ### As a library
 

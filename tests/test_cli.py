@@ -106,10 +106,10 @@ def test_query_success(runner: CliRunner, server_port: int) -> None:
     assert "seconds" in result.output
 
 
-def test_query_terse(runner: CliRunner, server_port: int) -> None:
+def test_query_time_only(runner: CliRunner, server_port: int) -> None:
     result = runner.invoke(
         roughly.cli.cli,
-        ["query", "--terse", "127.0.0.1", str(server_port), ROUGHLY_PUBLIC_KEY_B64],
+        ["query", "--time-only", "127.0.0.1", str(server_port), ROUGHLY_PUBLIC_KEY_B64],
     )
     assert result.exit_code == 0, result.output
     line = result.output.strip()
@@ -189,9 +189,9 @@ def test_query_roughtime_error(runner: CliRunner) -> None:
     assert "Roughtime protocol error" in result.output
 
 
-def test_server_keygen_writes_env(runner: CliRunner) -> None:
+def test_keygen_writes_env(runner: CliRunner) -> None:
     with runner.isolated_filesystem():
-        result = runner.invoke(roughly.cli.cli, ["server", "keygen"])
+        result = runner.invoke(roughly.cli.cli, ["keygen"])
         assert result.exit_code == 0, result.output
         assert "Public key" in result.output
 
@@ -201,19 +201,19 @@ def test_server_keygen_writes_env(runner: CliRunner) -> None:
         assert len(base64.b64decode(private_b64)) == 32
 
 
-def test_server_keygen_refuses_overwrite(runner: CliRunner) -> None:
+def test_keygen_refuses_overwrite(runner: CliRunner) -> None:
     with runner.isolated_filesystem():
         Path(".env").write_text("ROUGHLY_PRIVATE_KEY=existing\n", encoding="utf-8")
-        result = runner.invoke(roughly.cli.cli, ["server", "keygen"], input="n\n")
+        result = runner.invoke(roughly.cli.cli, ["keygen"], input="n\n")
         assert result.exit_code == 0
         assert "Aborting" in result.output
         assert Path(".env").read_text(encoding="utf-8") == "ROUGHLY_PRIVATE_KEY=existing\n"
 
 
-def test_server_keygen_accepts_overwrite(runner: CliRunner) -> None:
+def test_keygen_accepts_overwrite(runner: CliRunner) -> None:
     with runner.isolated_filesystem():
         Path(".env").write_text("ROUGHLY_PRIVATE_KEY=existing\n", encoding="utf-8")
-        result = runner.invoke(roughly.cli.cli, ["server", "keygen"], input="y\n")
+        result = runner.invoke(roughly.cli.cli, ["keygen"], input="y\n")
         assert result.exit_code == 0, result.output
         new_contents = Path(".env").read_text(encoding="utf-8")
         assert "existing" not in new_contents
@@ -246,19 +246,21 @@ def endpoints() -> Iterator[list[tuple[int, str]]]:
         yield servers
 
 
-def test_ecosystem_state(runner: CliRunner, server_port: int) -> None:
+def test_status(runner: CliRunner, server_port: int) -> None:
     with runner.isolated_filesystem():
-        _write_ecosystem(Path("ecosystem.json"), [(server_port, ROUGHLY_PUBLIC_KEY_B64)])
-        result = runner.invoke(roughly.cli.cli, ["ecosystem", "state"])
+        _write_ecosystem(Path("servers.json"), [(server_port, ROUGHLY_PUBLIC_KEY_B64)])
+        result = runner.invoke(roughly.cli.cli, ["status", "--servers", "servers.json"])
         assert result.exit_code == 0, result.output
         assert "Available servers:" in result.output
         assert "localhost" in result.output
 
 
-def test_ecosystem_malfeasance_insufficient_servers(runner: CliRunner, server_port: int) -> None:
+def test_measure_insufficient_servers(runner: CliRunner, server_port: int) -> None:
     with runner.isolated_filesystem():
-        _write_ecosystem(Path("ecosystem.json"), [(server_port, ROUGHLY_PUBLIC_KEY_B64)])
-        result = runner.invoke(roughly.cli.cli, ["ecosystem", "malfeasance", "--always-write"])
+        _write_ecosystem(Path("servers.json"), [(server_port, ROUGHLY_PUBLIC_KEY_B64)])
+        result = runner.invoke(
+            roughly.cli.cli, ["measure", "--servers", "servers.json", "--always-write"]
+        )
         assert result.exit_code == 1
         assert "at least three reachable servers" in result.output
         assert "No malfeasance detected" not in result.output
@@ -266,12 +268,12 @@ def test_ecosystem_malfeasance_insufficient_servers(runner: CliRunner, server_po
 
 
 @pytest.mark.parametrize("always_write", [False, True], ids=["default", "always-write"])
-def test_ecosystem_malfeasance_clean(
+def test_measure_clean(
     runner: CliRunner, endpoints: list[tuple[int, str]], *, always_write: bool
 ) -> None:
     with runner.isolated_filesystem():
         _write_ecosystem(Path("ecosystem.json"), endpoints)
-        command = ["ecosystem", "malfeasance"]
+        command = ["measure"]
         if always_write:
             command.append("--always-write")
         result = runner.invoke(roughly.cli.cli, command)
@@ -287,7 +289,7 @@ def test_ecosystem_malfeasance_clean(
             assert "No malfeasance detected." in result.output
 
 
-def test_malfeasance_repeats_once_and_preserves_first_report(runner: CliRunner) -> None:
+def test_measure_repeats_once_and_preserves_first_report(runner: CliRunner) -> None:
     first = {"responses": [{"request": "first"}]}
     second = {"responses": [{"request": "second"}]}
     with (
@@ -297,7 +299,7 @@ def test_malfeasance_repeats_once_and_preserves_first_report(runner: CliRunner) 
         patch.object(asyncio, "sleep"),
     ):
         _write_ecosystem(Path("ecosystem.json"), [])
-        result = runner.invoke(roughly.cli.cli, ["ecosystem", "malfeasance"])
+        result = runner.invoke(roughly.cli.cli, ["measure"])
         assert result.exit_code == 0, result.output
         assert "Malfeasance detected." in result.output
         assert "second measurement was consistent" in result.output

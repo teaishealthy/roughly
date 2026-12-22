@@ -34,4 +34,4 @@ ENV PYTHONUNBUFFERED=1
 
 EXPOSE 5319/udp
 
-CMD ["-m", "roughly.cli", "-v", "server", "run"]
+CMD ["-m", "roughly.cli", "-v", "serve"]

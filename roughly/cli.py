@@ -36,7 +36,7 @@ REASON_EXPLANATIONS: dict[roughly.errors.RoughtimeErrorReason, str] = {
 )
 @click.group()
 def cli(verbose: bool) -> None:
-    """roughly: A Roughtime client."""
+    """Ask a Roughtime server for the time, or run your own."""
     if verbose:
         logging.basicConfig(level=logging.DEBUG)
 
@@ -63,7 +63,7 @@ async def _very_dangerously_query(
 @click.argument("host")
 @click.argument("port", type=int, default=DEFAULT_PORT)
 @click.argument("public-key", required=False)
-@click.option("--terse", is_flag=True, help="Only output the time")
+@click.option("--time-only", is_flag=True, help="Print only the Unix timestamp in seconds")
 @click.option("--timeout", type=float, default=5.0, help="Request timeout in seconds")
 @click.option(
     "--very-dangerously-disable-verification",
@@ -74,7 +74,7 @@ def query(
     host: str,
     port: int,
     public_key: str | None,
-    terse: bool,
+    time_only: bool,
     timeout: float,
     very_dangerously_disable_verification: bool,
 ) -> None:
@@ -117,19 +117,25 @@ def query(
 
     unix_time = response.signed_response.midpoint
     radius = response.signed_response.radius
-    if terse:
+    if time_only:
         click.echo(unix_time)
     else:
         click.echo(f"Current time: {unix_time} ± {radius} seconds")
 
 
-@cli.group()
-def ecosystem() -> None:
-    """Commands for working with Roughtime ecosystems."""
+_servers_option = click.option(
+    "--servers",
+    "servers_path",
+    metavar="FILE",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=Path("ecosystem.json"),
+    show_default=True,
+    help="Path to the JSON server list",
+)
 
 
-async def _ecosystem_state(ecosystem_path: Path) -> None:
-    ecosystem = roughly.ecosystem.load_ecosystem(ecosystem_path)
+async def _show_status(servers_path: Path) -> None:
+    ecosystem = roughly.ecosystem.load_ecosystem(servers_path)
     selected_servers = await roughly.ecosystem.reachable_servers(ecosystem)
 
     click.echo(
@@ -172,15 +178,11 @@ async def _ecosystem_state(ecosystem_path: Path) -> None:
             click.echo(f"- {server.name}: time={server_time} ± {radius} seconds")
 
 
-@ecosystem.command()
-@click.argument(
-    "ecosystem-path",
-    type=click.Path(exists=True, path_type=Path),
-    default=Path("ecosystem.json"),
-)
-def state(ecosystem_path: Path) -> None:
-    """Evaluate the state of a Roughtime ecosystem."""
-    asyncio.run(_ecosystem_state(ecosystem_path))
+@cli.command()
+@_servers_option
+def status(servers_path: Path) -> None:
+    """Show which configured servers respond and what times they return."""
+    asyncio.run(_show_status(servers_path))
 
 
 async def _measure(
@@ -194,13 +196,13 @@ async def _measure(
     return roughly.ecosystem.malfeasance_report(responses)
 
 
-async def _malfeasance_test(
-    ecosystem_path: Path,
+async def _run_measurement(
+    servers_path: Path,
     always_write: bool = False,
     report_location: Path | None = None,
 ) -> None:
     report_location = report_location or Path("malfeasance_report.json")
-    ecosystem = roughly.ecosystem.load_ecosystem(ecosystem_path)
+    ecosystem = roughly.ecosystem.load_ecosystem(servers_path)
     report = await _measure(ecosystem)
     detected = roughly.ecosystem.confirm_malfeasance(report)
     click.echo("Malfeasance detected." if detected else "No malfeasance detected.")
@@ -219,7 +221,7 @@ async def _malfeasance_test(
             click.echo("The second measurement was consistent.")
 
 
-@ecosystem.command()
+@cli.command()
 @click.option(
     "--always-write",
     is_flag=True,
@@ -230,32 +232,22 @@ async def _malfeasance_test(
     type=click.Path(path_type=Path),
     help="Location to save the malfeasance report",
 )
-@click.option(
-    "--ecosystem-path",
-    type=click.Path(exists=True, path_type=Path),
-    default=Path("ecosystem.json"),
-    help="Path to the ecosystem JSON file",
-)
-def malfeasance(always_write: bool, report_location: Path | None, ecosystem_path: Path) -> None:
-    """Run a malfeasance test on the Roughtime ecosystem."""
+@_servers_option
+def measure(always_write: bool, report_location: Path | None, servers_path: Path) -> None:
+    """Check signed timestamps across servers for contradictions."""
     try:
         asyncio.run(
-            _malfeasance_test(
+            _run_measurement(
                 always_write=always_write,
                 report_location=report_location,
-                ecosystem_path=ecosystem_path,
+                servers_path=servers_path,
             )
         )
     except roughly.errors.RoughtimeError as exc:
         raise click.ClickException(str(exc)) from exc
 
 
-@cli.group()
-def server() -> None:
-    """Commands for running a Roughtime server."""
-
-
-@server.command(name="run")
+@cli.command()
 @click.option(
     "--host",
     default="0.0.0.0",  # noqa: S104
@@ -316,7 +308,7 @@ def server() -> None:
     envvar="ROUGHLY_GREASE_PROBABILITY",
     show_envvar=True,
 )
-def server_run(
+def serve(
     host: str,
     port: int,
     private_key: str | None,
@@ -347,8 +339,8 @@ def server_run(
         click.echo("\nServer stopped.")
 
 
-@server.command(name="keygen")
-def server_keygen() -> None:
+@cli.command()
+def keygen() -> None:
     """Generate a new Ed25519 key pair for the server."""
     key = roughly.server.generate_key()
     private_key_bytes = key.private_bytes_raw()
