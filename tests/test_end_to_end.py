@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
@@ -55,8 +56,12 @@ async def test_server_and_client(use_generator: bool) -> None:
 async def test_ecosystem() -> None:
     async with contextlib.AsyncExitStack() as stack:
         candidates = [await stack.enter_async_context(run_server()) for _ in range(4)]
-        selected = await ecosystem.pick_servers([*candidates, candidates[0]])
+        for target in candidates[:2]:
+            target.name = f"shared#{target.name}"
+        selected = await ecosystem.pick_servers(candidates)
         assert len(selected) == len({s.public_key for s in selected}) == 3
+        assert candidates[2] in selected
+        assert candidates[3] in selected
         responses = await ecosystem.query_servers(selected)
         assert len(responses) == 6
         assert [target for target, _, _ in responses] == selected * 2
@@ -78,9 +83,26 @@ async def test_ecosystem() -> None:
 async def test_measurement_requires_three_distinct_keys() -> None:
     async with run_server() as target:
         with pytest.raises(RoughtimeError, match="three reachable servers"):
-            await ecosystem.pick_servers([target] * 3)
+            await ecosystem.pick_servers([target])
+        with pytest.raises(RoughtimeError, match="Duplicate public key"):
+            await ecosystem.pick_servers([target] * 2)
         with pytest.raises(RoughtimeError, match="three servers"):
             await ecosystem.query_servers([target] * 3)
+
+
+@pytest.mark.asyncio
+async def test_measurement_groups_by_operator_and_rejects_duplicate_keys(
+    measurement_servers: list[ecosystem.Server],
+) -> None:
+    first, second, third = measurement_servers
+    first.name = f"shared#{first.name}"
+    second.name = f"shared#{second.name}"
+    with pytest.raises(RoughtimeError, match="three distinct operator or key groups"):
+        await ecosystem.pick_servers([first, second, third])
+
+    duplicate = replace(first, name="other#alternate", addresses=[])
+    with pytest.raises(RoughtimeError, match="Duplicate public key"):
+        await ecosystem.pick_servers([duplicate, first, second, third])
 
 
 @pytest.mark.asyncio

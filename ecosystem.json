@@ -49,7 +49,7 @@
       ]
     },
     {
-      "name": "ilimit-rt02.ilimit.cat",
+      "name": "ilimit#ilimit-rt02.ilimit.cat",
       "version": 2147483662,
       "publicKeyType": "ed25519",
       "publicKey": "XTNZR7TIw4iMV2mNOVNPYzmWxXxg1DA16o2SYLp1k8k=",
@@ -61,7 +61,7 @@
       ]
     },
     {
-      "name": "ilimit-rt01.ilimit.cat",
+      "name": "ilimit#ilimit-rt01.ilimit.cat",
       "version": 2147483662,
       "publicKeyType": "ed25519",
       "publicKey": "Oj8AxjzCYMlBicllTdeiJOEluLHdxijGd6sSaS993eo=",
@@ -73,7 +73,7 @@
       ]
     },
     {
-      "name": "sth2.roughtime.netnod.se",
+      "name": "netnod#sth2.roughtime.netnod.se",
       "version": 1,
       "publicKeyType": "ed25519",
       "publicKey": "T/xxX4ERUBAOpt64Z8phWamKsASZxJ0VWuiPm3GS/8g=",
@@ -85,7 +85,7 @@
       ]
     },
     {
-      "name": "sth1.roughtime.netnod.se",
+      "name": "netnod#sth1.roughtime.netnod.se",
       "version": 1,
       "publicKeyType": "ed25519",
       "publicKey": "9l1JN4HakGnG44yyqyNNCb0HN0XfsysBbnl/kbZoZDc=",

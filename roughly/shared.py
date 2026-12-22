@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
 MJD_UNIX_EPOCH = 40587
 SECONDS_IN_A_DAY = 86400
+MICROSECONDS_PER_SECOND = 1_000_000
 
 
 PACKET_SIZE = 1024
@@ -305,11 +306,16 @@ def index_by_tag(tag_list: Iterable[Tag], tag_value: int) -> int | None:
     return None
 
 
-def convert_mjd_to_unix(mjd: int) -> int:
+def mjd_to_unix_microseconds(mjd: int) -> int:
     mjd_days = mjd >> 40
     microseconds = mjd & 0xFFFFFFFFFF
-    return (mjd_days - MJD_UNIX_EPOCH) * SECONDS_IN_A_DAY + microseconds_to_seconds(microseconds)
+    unix_days = mjd_days - MJD_UNIX_EPOCH
+    return unix_days * SECONDS_IN_A_DAY * MICROSECONDS_PER_SECOND + microseconds
+
+
+def convert_mjd_to_unix(mjd: int) -> int:
+    return microseconds_to_seconds(mjd_to_unix_microseconds(mjd))
 
 
 def microseconds_to_seconds(microseconds: int) -> int:
-    return microseconds // 1_000_000
+    return microseconds // MICROSECONDS_PER_SECOND

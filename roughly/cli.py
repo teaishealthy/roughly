@@ -4,18 +4,25 @@ import json
 import logging
 import time
 import traceback
+from collections import defaultdict
+from collections.abc import Set as AbstractSet
 from pathlib import Path
 from typing import Any, cast
 
 import click
+from click.core import ParameterSource
 
 import roughly.client
 import roughly.ecosystem
 import roughly.errors
+import roughly.impeachment
 import roughly.server
 from roughly.shared import DEFAULT_PORT
 
 # ruff: noqa: FBT001, FBT002
+
+_DEFAULT_REPORT = Path("malfeasance_report.json")
+_DEFAULT_SERVERS = Path("ecosystem.json")
 
 REASON_EXPLANATIONS: dict[roughly.errors.RoughtimeErrorReason, str] = {
     "key-age": "The delegated signing key isn't valid at the current time.",
@@ -128,9 +135,9 @@ _servers_option = click.option(
     "servers_path",
     metavar="FILE",
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
-    default=Path("ecosystem.json"),
+    default=_DEFAULT_SERVERS,
     show_default=True,
-    help="Path to the JSON server list",
+    help="Path to the ecosystem JSON file",
 )
 
 
@@ -201,7 +208,7 @@ async def _run_measurement(
     always_write: bool = False,
     report_location: Path | None = None,
 ) -> None:
-    report_location = report_location or Path("malfeasance_report.json")
+    report_location = report_location or _DEFAULT_REPORT
     ecosystem = roughly.ecosystem.load_ecosystem(servers_path)
     report = await _measure(ecosystem)
     detected = roughly.ecosystem.confirm_malfeasance(report)
@@ -245,6 +252,158 @@ def measure(always_write: bool, report_location: Path | None, servers_path: Path
         )
     except roughly.errors.RoughtimeError as exc:
         raise click.ClickException(str(exc)) from exc
+
+
+def _load_impeachment_servers(path: Path, *, allow_missing: bool) -> list[roughly.ecosystem.Server]:
+    try:
+        servers = roughly.ecosystem.load_ecosystem(path)
+    except FileNotFoundError as exc:
+        if allow_missing:
+            return []
+        raise click.UsageError(f"{path}: {exc}") from exc
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise click.UsageError(f"{path}: {exc}") from exc
+
+    ed25519_servers: list[roughly.ecosystem.Server] = []
+    for server in servers:
+        try:
+            roughly.ecosystem.operator_name(server.name)
+        except (TypeError, ValueError) as exc:
+            raise click.UsageError(f"{path}: {exc}") from exc
+        if server.public_key_type == "ed25519":
+            if len(server.public_key) != roughly.ecosystem.ED25519_PUBLIC_KEY_SIZE:
+                raise click.UsageError(f"{path}: Invalid public key for {server.name!r}")
+            ed25519_servers.append(server)
+    return ed25519_servers
+
+
+def _report_contradictions(
+    path: Path,
+    known_keys: AbstractSet[bytes],
+    *,
+    allow_unlisted: bool,
+) -> set[roughly.impeachment.Pair[bytes]]:
+    try:
+        with path.open(encoding="utf-8") as report_file:
+            responses = roughly.ecosystem.verify_malfeasance_report(json.load(report_file))
+    except (OSError, ValueError, roughly.ecosystem.BadReport) as exc:
+        raise click.UsageError(f"{path}: {exc}") from exc
+
+    if not allow_unlisted:
+        for index, (key, _) in enumerate(responses, start=1):
+            if key not in known_keys:
+                encoded = roughly.ecosystem.encode_public_key(key)
+                raise click.UsageError(f"{path}: Response {index}: Unlisted public key {encoded}")
+    return roughly.impeachment.contradictions(responses)
+
+
+def _group_pairs(
+    groups_by_key: dict[bytes, str],
+    pairs: set[roughly.impeachment.Pair[bytes]],
+) -> set[roughly.impeachment.Pair[str]]:
+    result: set[roughly.impeachment.Pair[str]] = set()
+    for left, right in pairs:
+        a = groups_by_key.get(left) or roughly.ecosystem.encode_public_key(left)
+        b = groups_by_key.get(right) or roughly.ecosystem.encode_public_key(right)
+        result.add((a, b) if a <= b else (b, a))
+    return result
+
+
+def _format_group(name: str, keys_by_group: dict[str, list[str]]) -> str:
+    keys = keys_by_group.get(name)
+    if not keys or keys == [name]:
+        return name
+    return f"{name} ({', '.join(sorted(keys))})"
+
+
+def _print_impeachment_verdict(
+    verdict: roughly.impeachment.Verdict,
+    groups_by_key: dict[bytes, str],
+    *,
+    has_contradictions: bool,
+    show_candidates: bool,
+) -> None:
+    if verdict.targets:
+        click.echo("IMPEACH " + json.dumps(sorted(verdict.targets), separators=(",", ":")))
+    elif has_contradictions:
+        click.echo("UNDECIDED")
+    else:
+        click.echo("CONSISTENT")
+
+    if show_candidates:
+        if verdict.unresolved:
+            click.echo(f"Unresolved contradictory pairs: {verdict.unresolved}")
+        keys_by_group: dict[str, list[str]] = defaultdict(list)
+        for key, group in groups_by_key.items():
+            keys_by_group[group].append(roughly.ecosystem.encode_public_key(key))
+        click.echo("Candidates:")
+        for candidate in verdict.candidates:
+            labels = (_format_group(name, keys_by_group) for name in sorted(candidate))
+            click.echo("  {" + ", ".join(labels) + "}")
+
+
+@cli.command()
+@click.argument(
+    "report",
+    nargs=-1,
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=(_DEFAULT_REPORT,),
+)
+@click.option(
+    "--policy",
+    type=click.Choice(("direct-only", "least-keys", "least-operators")),
+    default="direct-only",
+    show_default=True,
+    help="Rule for deciding which keys or operators to impeach",
+)
+@click.option("--show-candidates", is_flag=True, help="List all minimal explanations")
+@click.option(
+    "--servers",
+    "servers_path",
+    metavar="FILE",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=_DEFAULT_SERVERS,
+    show_default=True,
+    help="Path to the ecosystem JSON file",
+)
+@click.option("--allow-unlisted", is_flag=True, help="Accept verified keys outside the ecosystem")
+@click.pass_context
+def impeach(
+    ctx: click.Context,
+    report: tuple[Path, ...],
+    policy: roughly.impeachment.Policy,
+    show_candidates: bool,
+    servers_path: Path,
+    allow_unlisted: bool,
+) -> None:
+    """Decide whom to impeach from signed reports (default: malfeasance_report.json)."""
+    allow_missing = (
+        allow_unlisted and ctx.get_parameter_source("servers_path") is ParameterSource.DEFAULT
+    )
+    servers = _load_impeachment_servers(servers_path, allow_missing=allow_missing)
+    known_keys = {server.public_key for server in servers}
+
+    key_pairs: set[roughly.impeachment.Pair[bytes]] = set()
+    for path in report:
+        key_pairs.update(_report_contradictions(path, known_keys, allow_unlisted=allow_unlisted))
+
+    try:
+        groups_by_key = roughly.ecosystem.resolve_groups(
+            servers, by_operator=policy == "least-operators"
+        )
+    except (TypeError, ValueError) as exc:
+        raise click.UsageError(f"{servers_path}: {exc}") from exc
+
+    pairs = _group_pairs(groups_by_key, key_pairs)
+    verdict = roughly.impeachment.decide(policy, pairs, show_candidates=show_candidates)
+    _print_impeachment_verdict(
+        verdict,
+        groups_by_key,
+        has_contradictions=bool(pairs),
+        show_candidates=show_candidates,
+    )
+    if not verdict.targets:
+        ctx.exit(1)
 
 
 @cli.command()

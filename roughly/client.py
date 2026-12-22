@@ -22,6 +22,7 @@ from roughly.models import (
 from roughly.shared import (
     GOOGLE_ROUGHTIME_SENTINEL,
     LAST_TOP_LEVEL_VER_VERSION,
+    MICROSECONDS_PER_SECOND,
     RFC_VERSION,
     UINT32_MAX,
     VERSIONS_SUPPORTED,
@@ -30,9 +31,11 @@ from roughly.shared import (
     format_versions,
     get_by_tag,
     is_draft_version,
+    mjd_to_unix_microseconds,
     partial_sha512,
     unpack_uint32,
     unpack_uint32_list,
+    unpack_uint64,
     versions_strictly_increasing,
 )
 
@@ -329,6 +332,21 @@ class VerifiableResponse(Response):
                 h = self._profile.hasher(b"\x01" + node + h)
 
         return h == self.signed_response.root
+
+    def time_bounds_us(self) -> tuple[int, int]:
+        """Return the signed time interval endpoints (lower, upper) in Unix microseconds."""
+        if self._profile.use_mjd:
+            # SignedResponse rounds draft-7 MJD values to whole seconds.
+            signed_tags = Message.from_bytes(self.srep_raw).tags
+            midpoint = mjd_to_unix_microseconds(
+                unpack_uint64(get_by_tag(signed_tags, tags.MIDP).value, what="MIDP"),
+            )
+            radius = unpack_uint32(get_by_tag(signed_tags, tags.RADI).value, what="RADI")
+        else:
+            scale = 1 if self._profile.midpoint_in_microseconds else MICROSECONDS_PER_SECOND
+            midpoint = self.signed_response.midpoint * scale
+            radius = self.signed_response.radius * scale
+        return midpoint - radius, midpoint + radius
 
     def verify(self, long_term_public_key_bytes: bytes) -> bool:
         delegation_context_string = self._profile.delegation_context

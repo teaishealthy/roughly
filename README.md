@@ -51,6 +51,42 @@ roughly measure
 roughly status
 ```
 
+`roughly measure` groups servers with the same operator prefix. Each key without an operator label forms its own group.
+Measurement requires three reachable groups and randomly picks one server from each of three groups. See the naming convention under [Ecosystem](#ecosystem).
+
+#### Reviewing malfeasance reports
+
+`roughly impeach` verifies reports offline and returns one verdict for the supplied evidence.
+It reads `malfeasance_report.json` by default. You can also pass several reports:
+
+```bash
+roughly impeach --policy least-keys --show-candidates first.json second.json
+```
+
+| Policy | Verdict rule |
+| --- | --- |
+| `direct-only` (default) | Impeach keys whose own signed responses contradict each other. |
+| `least-keys` | Impeach the unique smallest set of keys that accounts for all verified contradictions. |
+| `least-operators` | Apply the same rule to groups. Keys with the same operator prefix form a group, and each unlabeled key forms its own group. |
+
+Standard output is one line by default. Read the verdict from the first word. For `IMPEACH`, parse the rest of the line as a JSON array of strings.
+
+| Output | Meaning |
+| --- | --- |
+| `IMPEACH ["alder#east","birch#west wing"]` | Impeach the listed servers or operators. |
+| `UNDECIDED` | Contradictions exist and the policy leaves attribution undecided. |
+| `CONSISTENT` | The reported times are consistent with receipt order. |
+
+Server targets use their ecosystem name when unique, or the base64 public key when no unique name is available. Duplicate public keys in the ecosystem are rejected.
+
+`--show-candidates` appends all explanations whose members are each needed to account for the contradictions.
+For A–B and A–C, the candidates are `{A}` and `{B, C}`, and `least-keys` impeaches A.
+
+Report keys must appear in `ecosystem.json` or the ecosystem file passed with `--servers FILE`.
+Use `--allow-unlisted` to accept keys outside the ecosystem or to review reports without an ecosystem file.
+
+The exit code is `0` for an impeachment, `1` for an undecided verdict or no contradictions, and `2` for unusable input.
+
 #### Running a server
 
 You can also run your own Roughtime server using `roughly`.
@@ -124,7 +160,7 @@ if confirm_malfeasance(report):
         json.dump(report, f, indent=2)
 ```
 
-`pick_servers` randomly picks three reachable servers with distinct keys. `query_servers` queries them twice in the same order and returns one `(server, response, rand)` tuple per query. `confirm_malfeasance` returns true when the reported times can't be correct in the order received.
+`pick_servers` randomly picks three reachable servers with distinct keys and at most one server per labeled operator. `query_servers` queries them twice in the same order and returns one `(server, response, rand)` tuple per query. `confirm_malfeasance` returns true when the reported times can't be correct in the order received.
 
 #### Running a server
 
@@ -155,6 +191,9 @@ await roughly.server.serve(ScaryServer.create())
 ## Ecosystem
 
 An example ecosystem file can be found at [ecosystem.json](ecosystem.json), I tried my best to include as many servers as I could find.
+
+Server names in the ecosystem use `[operator#]server`. For example, `netnod#sth1.roughtime.netnod.se` identifies a server operated by `netnod`.
+The operator prefix is case-sensitive and optional.
 
 If you know of any other Roughtime servers, run your own server, or have updated public keys for any of the listed servers, please open a PR or an issue!
 
