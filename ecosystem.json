@@ -74,25 +74,25 @@
     },
     {
       "name": "sth2.roughtime.netnod.se",
-      "version": 2147483655,
+      "version": 1,
       "publicKeyType": "ed25519",
       "publicKey": "T/xxX4ERUBAOpt64Z8phWamKsASZxJ0VWuiPm3GS/8g=",
       "addresses": [
         {
           "protocol": "udp",
-          "address": "sth2.roughtime.netnod.se:2002"
+          "address": "sth2.roughtime.netnod.se:5319"
         }
       ]
     },
     {
       "name": "sth1.roughtime.netnod.se",
-      "version": 2147483655,
+      "version": 1,
       "publicKeyType": "ed25519",
       "publicKey": "9l1JN4HakGnG44yyqyNNCb0HN0XfsysBbnl/kbZoZDc=",
       "addresses": [
         {
           "protocol": "udp",
-          "address": "sth1.roughtime.netnod.se:2002"
+          "address": "sth1.roughtime.netnod.se:5319"
         }
       ]
     },
@@ -109,14 +109,14 @@
       ]
     },
     {
-      "name": "TimeNL-Roughtime",
-      "version": 2147483660,
+      "name": "rough.time.nl",
+      "version": 1,
       "publicKeyType": "ed25519",
       "publicKey": "v2CievhgKsxzlWPwIkYFUXeA51Akhkv5uhJCj1/kbiY=",
       "addresses": [
         {
           "protocol": "udp",
-          "address": "rough.time.nl:2002"
+          "address": "rough.time.nl:5319"
         }
       ]
     },
@@ -129,6 +129,42 @@
         {
           "protocol": "udp",
           "address": "roughtime.sturdystatistics.com:2002"
+        }
+      ]
+    },
+    {
+      "name": "roughtime.alastyr.com",
+      "version": 2147483660,
+      "publicKeyType": "ed25519",
+      "publicKey": "/2Al59PlwUTJHas/VS+FN6BhO9ify/wIjoH2Ezv4V7w=",
+      "addresses": [
+        {
+          "protocol": "udp",
+          "address": "roughtime.alastyr.com:2002"
+        }
+      ]
+    },
+    {
+      "name": "roughtime.gnpk.zip",
+      "version": 1,
+      "publicKeyType": "ed25519",
+      "publicKey": "nfvS0Ds8q3bSIgwDmnNn+xPUj68K5W4upHuJIJ/QrSM=",
+      "addresses": [
+        {
+          "protocol": "udp",
+          "address": "roughtime.gnpk.zip:5319"
+        }
+      ]
+    },
+    {
+      "name": "us.ntp.inutile.pro",
+      "version": 2147483660,
+      "publicKeyType": "ed25519",
+      "publicKey": "V7hnCRDc7iR2uv0VrmGu37Yn3ovdHjcDW8oiFGC7hh4=",
+      "addresses": [
+        {
+          "protocol": "udp",
+          "address": "us.ntp.inutile.pro:2002"
         }
       ]
     }
