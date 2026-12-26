@@ -17,7 +17,7 @@ from roughly.models import Message, Packet, Tag
 from roughly.shared import RFC_VERSION, ROUGHTIM
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable, Iterator
 
 
 def make_small_tcp_request(
@@ -377,18 +377,26 @@ async def test_tcp_client_disconnect_while_queued_does_not_break_batcher() -> No
     assert client.VerifiableResponse.from_packet(raw=raw2, request=req2).verify(pubkey)
 
 
-@pytest.mark.asyncio
-async def test_server_serve_respects_tcp_false() -> None:
-    srv = server.Server.create()
+@contextlib.contextmanager
+def _stub_transports() -> Iterator[tuple[MagicMock, MagicMock, AsyncMock, AsyncMock]]:
     udp_transport = MagicMock()
     udp_transport.get_extra_info.return_value = ("127.0.0.1", 5319)
+    tcp_server = MagicMock()
+    tcp_server.wait_closed = AsyncMock()
     mock_udp = AsyncMock(return_value=udp_transport)
-    mock_tcp = AsyncMock()
+    mock_tcp = AsyncMock(return_value=tcp_server)
     with (
         patch.object(server, "_start_udp_server", mock_udp),
         patch.object(server, "_start_tcp_server", mock_tcp),
     ):
-        task = asyncio.create_task(srv.serve("127.0.0.1", 0, tcp=False))
+        yield udp_transport, tcp_server, mock_udp, mock_tcp
+
+
+@pytest.mark.asyncio
+async def test_server_serve_respects_tcp_false() -> None:
+    srv = server.Server.create()
+    with _stub_transports() as (_, _, mock_udp, mock_tcp):
+        task = asyncio.create_task(srv.serve("127.0.0.1", [0], tcp=False))
         await asyncio.sleep(0.02)
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -398,10 +406,96 @@ async def test_server_serve_respects_tcp_false() -> None:
     mock_tcp.assert_not_awaited()
 
 
-def test_cli_serve_no_tcp_flag() -> None:
+@pytest.mark.asyncio
+async def test_server_serve_multiple_ports() -> None:
+    srv = server.Server.create()
+    pubkey = server.public_key_bytes(srv.long_term_key)
+    bound_ports: list[int] = []
+    ready = asyncio.Event()
+
+    real_start_udp = server._start_udp_server
+
+    async def capture_udp(
+        factory: Callable[[], asyncio.DatagramProtocol], host: str, port: int
+    ) -> asyncio.DatagramTransport:
+        transport = await real_start_udp(factory, host, port)
+        bound_ports.append(transport.get_extra_info("sockname")[1])
+        if len(bound_ports) == 2:
+            ready.set()
+        return transport
+
+    with patch.object(server, "_start_udp_server", capture_udp):
+        task = asyncio.create_task(srv.serve("127.0.0.1", [0, 0], tcp=True))
+        try:
+            await asyncio.wait_for(ready.wait(), timeout=2.0)
+            await asyncio.sleep(0.02)
+            assert len(set(bound_ports)) == 2
+
+            resp = await client.send_request("127.0.0.1", bound_ports[0], pubkey)
+            assert resp.signed_response.radius > 0
+
+            reader, writer = await asyncio.open_connection("127.0.0.1", bound_ports[1])
+            try:
+                req = make_small_tcp_request()
+                writer.write(req)
+                await writer.drain()
+                raw = await read_packet(reader)
+            finally:
+                await _close_writer(writer)
+            assert client.VerifiableResponse.from_packet(raw=raw, request=req).verify(pubkey)
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+
+@pytest.mark.asyncio
+async def test_server_serve_rejects_empty_ports() -> None:
+    srv = server.Server.create()
+    with pytest.raises(ValueError, match="At least one port"):
+        await srv.serve("127.0.0.1", [])
+
+
+@pytest.mark.asyncio
+async def test_server_serve_cleans_up_on_bind_failure() -> None:
+    srv = server.Server.create()
+    with _stub_transports() as (udp_transport, tcp_server, mock_udp, _):
+        mock_udp.side_effect = [udp_transport, OSError("address in use")]
+        with pytest.raises(OSError, match="address in use"):
+            await srv.serve("127.0.0.1", [5319, 2002], tcp=True)
+
+    udp_transport.close.assert_called_once()
+    tcp_server.close.assert_called_once()
+    tcp_server.wait_closed.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("args", "env", "expected_ports", "expected_tcp", "expected_output"),
+    [
+        (["serve", "--no-tcp", "--port", "5319"], None, (5319,), False, "0.0.0.0:5319"),
+        (
+            ["serve", "--port", "5319", "-p", "2002"],
+            None,
+            (5319, 2002),
+            True,
+            "0.0.0.0:5319, 0.0.0.0:2002",
+        ),
+        (["serve"], {"ROUGHLY_PORT": "5319 2002"}, (5319, 2002), True, "0.0.0.0:5319, 0.0.0.0:2002"),
+    ],
+    ids=["no-tcp", "multi-flag", "multi-env"],
+)
+def test_cli_serve_options(
+    args: list[str],
+    env: dict[str, str] | None,
+    expected_ports: tuple[int, ...],
+    *,
+    expected_tcp: bool,
+    expected_output: str,
+) -> None:
     runner = CliRunner()
     serve_mock = AsyncMock()
     with patch.object(server.Server, "serve", serve_mock):
-        result = runner.invoke(cli.cli, ["serve", "--no-tcp", "--port", "5319"])
+        result = runner.invoke(cli.cli, args, env=env)
     assert result.exit_code == 0, result.output
-    serve_mock.assert_awaited_once_with("0.0.0.0", 5319, tcp=False)  # noqa: S104
+    assert expected_output in result.output
+    serve_mock.assert_awaited_once_with("0.0.0.0", expected_ports, tcp=expected_tcp)  # noqa: S104

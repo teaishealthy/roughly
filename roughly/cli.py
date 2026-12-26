@@ -418,9 +418,10 @@ def impeach(
 @click.option(
     "--port",
     "-p",
-    default=DEFAULT_PORT,
+    default=(DEFAULT_PORT,),
     type=int,
-    help="Port to bind to",
+    multiple=True,
+    help="Port to bind to (repeat for multiple ports; space-separated in ROUGHLY_PORT)",
     envvar="ROUGHLY_PORT",
     show_default=True,
     show_envvar=True,
@@ -476,7 +477,7 @@ def impeach(
 )
 def serve(
     host: str,
-    port: int,
+    port: tuple[int, ...],
     private_key: str | None,
     radius: int,
     validity_seconds: int | None,
@@ -498,7 +499,8 @@ def serve(
     pub_bytes = roughly.server.public_key_bytes(config.long_term_key)
     public_key_b64 = base64.b64encode(pub_bytes).decode()
     click.echo(f"Server public key (base64): {public_key_b64}")
-    click.echo(f"Starting Roughtime server on {host}:{port}")
+    endpoints = ", ".join(f"{host}:{p}" for p in port)
+    click.echo(f"Starting Roughtime server on {endpoints}")
 
     try:
         asyncio.run(config.serve(host, port, tcp=not no_tcp))

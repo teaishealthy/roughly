@@ -448,7 +448,7 @@ class Server:
     async def serve(
         self,
         host: str = "0.0.0.0",  # noqa: S104
-        port: int = DEFAULT_PORT,
+        ports: Sequence[int] = (DEFAULT_PORT,),
         *,
         tcp: bool = True,
     ) -> None:
@@ -456,28 +456,38 @@ class Server:
 
         Args:
             host (str, optional): The host to bind to. Defaults to "0.0.0.0"
-            port (int, optional): The port to listen on. Defaults to 5319.
-            tcp (bool, optional): Also listen on TCP on the same host and port. Defaults to True.
+            ports (Sequence[int], optional): Ports to listen on. Defaults to (5319,).
+            tcp (bool, optional): Also listen on TCP on the same host and ports. Defaults to True.
         """
-        udp_transport = await _start_udp_server(lambda: UDPHandler(self), host, port)
-        tcp_server: asyncio.AbstractServer | None = None
-        if tcp:
-            tcp_port = port or udp_transport.get_extra_info("sockname")[1]
-            tcp_server = await _start_tcp_server(self.queue, host, tcp_port)
-        task = asyncio.get_running_loop().create_task(
-            self._batch_processor(window_ms=self.window_ms)
-        )
+        if not ports:
+            raise ValueError("At least one port must be specified")
+
+        udp_transports: list[asyncio.DatagramTransport] = []
+        tcp_servers: list[asyncio.AbstractServer] = []
+        task: asyncio.Task[None] | None = None
 
         try:
+            for p in ports:
+                udp_transport = await _start_udp_server(lambda: UDPHandler(self), host, p)
+                udp_transports.append(udp_transport)
+                if tcp:
+                    tcp_port = p or udp_transport.get_extra_info("sockname")[1]
+                    tcp_servers.append(await _start_tcp_server(self.queue, host, tcp_port))
+
+            task = asyncio.get_running_loop().create_task(
+                self._batch_processor(window_ms=self.window_ms)
+            )
             await asyncio.Event().wait()
         finally:
-            udp_transport.close()
-            if tcp_server is not None:
+            for udp_transport in udp_transports:
+                udp_transport.close()
+            for tcp_server in tcp_servers:
                 tcp_server.close()
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
-            if tcp_server is not None:
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+            for tcp_server in tcp_servers:
                 await tcp_server.wait_closed()
 
     @staticmethod
