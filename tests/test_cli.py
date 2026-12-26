@@ -308,7 +308,7 @@ def test_measure_clean(
 ) -> None:
     with runner.isolated_filesystem():
         _write_ecosystem(Path("ecosystem.json"), endpoints)
-        command = ["measure"]
+        command = ["measure", "--servers", "ecosystem.json"]
         if always_write:
             command.append("--always-write")
         result = runner.invoke(roughly.cli.cli, command)
@@ -333,7 +333,6 @@ def test_measure_repeats_once_and_preserves_first_report(runner: CliRunner) -> N
         patch.object(roughly.ecosystem, "confirm_malfeasance", side_effect=[True, False]),
         patch.object(asyncio, "sleep"),
     ):
-        _write_ecosystem(Path("ecosystem.json"), [])
         result = runner.invoke(roughly.cli.cli, ["measure"])
         assert result.exit_code == 0, result.output
         assert "Malfeasance detected." in result.output

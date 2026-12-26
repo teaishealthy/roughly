@@ -121,12 +121,12 @@ def test_impeach_default_policy_and_paths(
 ) -> None:
     _write_ecosystem(signers)
     _write("malfeasance_report.json", _report(signers, ("A", 12), ("A", 9)))
-    result = runner.invoke(cli.cli, ["impeach"])
+    result = runner.invoke(cli.cli, ["impeach", "--servers", "ecosystem.json"])
     assert result.exit_code == 0, result.output
     assert result.stdout == 'IMPEACH ["A"]\n'
 
     _write("unresolved.json", _report(signers, ("B", 12), ("C", 9)))
-    args = ["impeach", "malfeasance_report.json", "unresolved.json"]
+    args = ["impeach", "--servers", "ecosystem.json", "malfeasance_report.json", "unresolved.json"]
     result = runner.invoke(cli.cli, args)
     assert result.exit_code == 0, result.output
     assert result.stdout == 'IMPEACH ["A"]\n'
@@ -139,7 +139,7 @@ def test_impeach_prints_json_targets(runner: CliRunner, signers: dict[str, serve
     _write_ecosystem(signers, {"alder#east": "A", "birch#west wing": "B"})
     _write("a.json", _report(signers, ("A", 12), ("A", 9)))
     _write("b.json", _report(signers, ("B", 12), ("B", 9)))
-    result = runner.invoke(cli.cli, ["impeach", "b.json", "a.json"])
+    result = runner.invoke(cli.cli, ["impeach", "--servers", "ecosystem.json", "b.json", "a.json"])
     assert result.exit_code == 0, result.output
     assert result.stdout == 'IMPEACH ["alder#east","birch#west wing"]\n'
 
@@ -147,7 +147,7 @@ def test_impeach_prints_json_targets(runner: CliRunner, signers: dict[str, serve
     data = json.loads(Path("ecosystem.json").read_text(encoding="utf-8"))
     data["servers"][1]["name"] = "alder#east"
     _write("ecosystem.json", data)
-    result = runner.invoke(cli.cli, ["impeach", "b.json", "a.json"])
+    result = runner.invoke(cli.cli, ["impeach", "--servers", "ecosystem.json", "b.json", "a.json"])
     assert result.exit_code == 0, result.output
     verdict, payload = result.stdout.split(" ", maxsplit=1)
     assert verdict == "IMPEACH"
@@ -166,7 +166,10 @@ def test_impeach_checks_order_within_each_report(
     _write("first.json", first)
     _write("second.json", second)
     _write("touching.json", touching)
-    result = runner.invoke(cli.cli, ["impeach", "first.json", "second.json", "touching.json"])
+    result = runner.invoke(
+        cli.cli,
+        ["impeach", "--servers", "ecosystem.json", "first.json", "second.json", "touching.json"],
+    )
     assert result.exit_code == 1, result.output
     assert result.stdout == "CONSISTENT\n"
 
@@ -176,7 +179,14 @@ def test_impeach_groups_operators_and_rejects_duplicate_keys(
 ) -> None:
     _write_ecosystem(signers, {"org#a": "A", "org#b": "B", "c": "C"})
     _write("report.json", _report(signers, ("A", 12), ("B", 9)))
-    command = ["impeach", "--policy", "least-operators", "report.json"]
+    command = [
+        "impeach",
+        "--servers",
+        "ecosystem.json",
+        "--policy",
+        "least-operators",
+        "report.json",
+    ]
     result = runner.invoke(cli.cli, command)
     assert result.exit_code == 0, result.output
     assert result.stdout == 'IMPEACH ["org"]\n'
@@ -201,7 +211,15 @@ def test_impeach_least_operators_can_select_an_unlabeled_key(
 ) -> None:
     _write("first.json", _report(signers, ("A", 12), ("B", 9)))
     _write("second.json", _report(signers, ("A", 12), ("C", 9)))
-    command = ["impeach", "--policy", "least-operators", "first.json", "second.json"]
+    command = [
+        "impeach",
+        "--servers",
+        "ecosystem.json",
+        "--policy",
+        "least-operators",
+        "first.json",
+        "second.json",
+    ]
 
     _write_ecosystem(signers, {"a": "A", "org#b": "B", "c": "C"})
     result = runner.invoke(cli.cli, command)
@@ -224,15 +242,12 @@ def test_impeach_least_operators_can_select_an_unlabeled_key(
 def test_impeach_ecosystem_requirement_and_override(
     runner: CliRunner, signers: dict[str, server.Server]
 ) -> None:
-    _write_ecosystem(signers, {"B": "B"})
     _write("report.json", _report(signers, ("A", 12), ("A", 9)))
     result = runner.invoke(cli.cli, ["impeach", "report.json"])
     assert result.exit_code == 2, result.output
     assert "report.json: Response 1: Unlisted public key" in result.stderr
 
     command = ["impeach", "--allow-unlisted", "report.json"]
-    assert runner.invoke(cli.cli, command).exit_code == 0
-    Path("ecosystem.json").unlink()
     result = runner.invoke(cli.cli, command)
     assert result.exit_code == 0, result.output
     assert result.stdout == f'IMPEACH ["{_key(signers["A"])}"]\n'
@@ -241,9 +256,9 @@ def test_impeach_ecosystem_requirement_and_override(
     assert result.exit_code == 0, result.output
     assert result.stdout == f'IMPEACH ["{_key(signers["A"])}"]\n'
 
-    result = runner.invoke(cli.cli, [*command, "--servers", "ecosystem.json"])
+    result = runner.invoke(cli.cli, [*command, "--servers", "missing.json"])
     assert result.exit_code == 2, result.output
-    assert "ecosystem.json" in result.stderr
+    assert "missing.json" in result.stderr
 
 
 @pytest.mark.parametrize(
@@ -268,7 +283,9 @@ def test_impeach_rejects_bad_report_before_returning_a_verdict(
         "rand": first_response["rand"],
     }[field]
     _write("invalid.json", report)
-    result = runner.invoke(cli.cli, ["impeach", "first.json", "invalid.json"])
+    result = runner.invoke(
+        cli.cli, ["impeach", "--servers", "ecosystem.json", "first.json", "invalid.json"]
+    )
     assert result.exit_code == 2, result.output
     assert f"invalid.json: Response 2: {error}" in result.stderr
     assert result.stdout == ""

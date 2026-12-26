@@ -44,7 +44,7 @@ roughly query time.teax.dev 2002 84pMADvKUcSOq5RNbVRjVrjiU16Dxo2XV2Qkm+4DRTg=
 
 The default Roughtime port is 5319. This example explicitly uses the server's configured port, 2002.
 
-Or run ecosystem queries (assuming you have an `ecosystem.json` file):
+Or run ecosystem queries using the bundled server list (or pass `--servers FILE`):
 
 ```bash
 roughly measure
@@ -82,8 +82,8 @@ Server targets use their ecosystem name when unique, or the base64 public key wh
 `--show-candidates` appends all explanations whose members are each needed to account for the contradictions.
 For A–B and A–C, the candidates are `{A}` and `{B, C}`, and `least-keys` impeaches A.
 
-Report keys must appear in `ecosystem.json` or the ecosystem file passed with `--servers FILE`.
-Use `--allow-unlisted` to accept keys outside the ecosystem or to review reports without an ecosystem file.
+Report keys must appear in the bundled ecosystem or the ecosystem file passed with `--servers FILE`.
+Use `--allow-unlisted` to accept keys outside the ecosystem.
 
 The exit code is `0` for an impeachment, `1` for an undecided verdict or no contradictions, and `2` for unusable input.
 
@@ -138,18 +138,17 @@ An *ecosystem* is a list of servers a client can query.
 `roughly.ecosystem` provides a flow for querying them and checking for disagreement:
 
 ```python
-from pathlib import Path
 import json
 
 from roughly.ecosystem import (
     confirm_malfeasance,
-    load_ecosystem,
+    load_default_ecosystem,
     malfeasance_report,
     pick_servers,
     query_servers,
 )
 
-ecosystem = load_ecosystem(Path("ecosystem.json"))
+ecosystem = load_default_ecosystem()
 selected_servers = await pick_servers(ecosystem)
 responses = await query_servers(selected_servers)
 report = malfeasance_report(responses)
@@ -190,7 +189,7 @@ await ScaryServer.create().serve()
 
 ## Ecosystem
 
-An example ecosystem file can be found at [ecosystem.json](ecosystem.json), I tried my best to include as many servers as I could find.
+The bundled ecosystem file can be found at [roughly/ecosystem.json](roughly/ecosystem.json), I tried my best to include as many servers as I could find.
 
 Server names in the ecosystem use `[operator#]server`. For example, `netnod#sth1.roughtime.netnod.se` identifies a server operated by `netnod`.
 The operator prefix is case-sensitive and optional.

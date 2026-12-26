@@ -230,3 +230,13 @@ def test_ecosystem_from_dict_validates_address_protocol() -> None:
     for bad_protocol in ("UDP", "TCP", "http", "", 123):
         with pytest.raises(ValueError, match="Unsupported address protocol"):
             ecosystem.Server.from_dict(make_entry(bad_protocol))
+
+
+def test_load_default_ecosystem() -> None:
+    servers = ecosystem.load_default_ecosystem()
+    assert len(servers) >= ecosystem.MIN_SERVERS
+    groups = ecosystem.resolve_groups(servers)
+    assert len(set(groups.values())) >= ecosystem.MIN_SERVERS
+    for srv in servers:
+        assert len(srv.public_key) == ecosystem.ED25519_PUBLIC_KEY_SIZE
+        assert srv.addresses

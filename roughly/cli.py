@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Any, cast
 
 import click
-from click.core import ParameterSource
 
 import roughly.client
 import roughly.ecosystem
@@ -23,7 +22,6 @@ from roughly.shared import DEFAULT_PORT
 # ruff: noqa: FBT001, FBT002
 
 _DEFAULT_REPORT = Path("malfeasance_report.json")
-_DEFAULT_SERVERS = Path("ecosystem.json")
 
 REASON_EXPLANATIONS: dict[roughly.errors.RoughtimeErrorReason, str] = {
     "key-age": "The delegated signing key isn't valid at the current time.",
@@ -153,14 +151,19 @@ _servers_option = click.option(
     "servers_path",
     metavar="FILE",
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
-    default=_DEFAULT_SERVERS,
-    show_default=True,
-    help="Path to the ecosystem JSON file",
+    default=None,
+    help="Path to the ecosystem JSON file (defaults to the bundled list)",
 )
 
 
-async def _show_status(servers_path: Path) -> None:
-    ecosystem = roughly.ecosystem.load_ecosystem(servers_path)
+def _load_servers(servers_path: Path | None) -> list[roughly.ecosystem.Server]:
+    if servers_path is None:
+        return roughly.ecosystem.load_default_ecosystem()
+    return roughly.ecosystem.load_ecosystem(servers_path)
+
+
+async def _show_status(servers_path: Path | None) -> None:
+    ecosystem = _load_servers(servers_path)
     selected_servers = await roughly.ecosystem.reachable_servers(ecosystem)
 
     click.echo(
@@ -205,7 +208,7 @@ async def _show_status(servers_path: Path) -> None:
 
 @cli.command()
 @_servers_option
-def status(servers_path: Path) -> None:
+def status(servers_path: Path | None) -> None:
     """Show which configured servers respond and what times they return."""
     asyncio.run(_show_status(servers_path))
 
@@ -222,12 +225,12 @@ async def _measure(
 
 
 async def _run_measurement(
-    servers_path: Path,
+    servers_path: Path | None,
     always_write: bool = False,
     report_location: Path | None = None,
 ) -> None:
     report_location = report_location or _DEFAULT_REPORT
-    ecosystem = roughly.ecosystem.load_ecosystem(servers_path)
+    ecosystem = _load_servers(servers_path)
     report = await _measure(ecosystem)
     detected = roughly.ecosystem.confirm_malfeasance(report)
     click.echo("Malfeasance detected." if detected else "No malfeasance detected.")
@@ -258,7 +261,7 @@ async def _run_measurement(
     help="Location to save the malfeasance report",
 )
 @_servers_option
-def measure(always_write: bool, report_location: Path | None, servers_path: Path) -> None:
+def measure(always_write: bool, report_location: Path | None, servers_path: Path | None) -> None:
     """Check signed timestamps across servers for contradictions."""
     try:
         asyncio.run(
@@ -272,25 +275,22 @@ def measure(always_write: bool, report_location: Path | None, servers_path: Path
         raise click.ClickException(str(exc)) from exc
 
 
-def _load_impeachment_servers(path: Path, *, allow_missing: bool) -> list[roughly.ecosystem.Server]:
+def _load_impeachment_servers(path: Path | None) -> list[roughly.ecosystem.Server]:
+    source = str(path) if path is not None else "bundled ecosystem"
     try:
-        servers = roughly.ecosystem.load_ecosystem(path)
-    except FileNotFoundError as exc:
-        if allow_missing:
-            return []
-        raise click.UsageError(f"{path}: {exc}") from exc
+        servers = _load_servers(path)
     except (OSError, KeyError, TypeError, ValueError) as exc:
-        raise click.UsageError(f"{path}: {exc}") from exc
+        raise click.UsageError(f"{source}: {exc}") from exc
 
     ed25519_servers: list[roughly.ecosystem.Server] = []
     for server in servers:
         try:
             roughly.ecosystem.operator_name(server.name)
         except (TypeError, ValueError) as exc:
-            raise click.UsageError(f"{path}: {exc}") from exc
+            raise click.UsageError(f"{source}: {exc}") from exc
         if server.public_key_type == "ed25519":
             if len(server.public_key) != roughly.ecosystem.ED25519_PUBLIC_KEY_SIZE:
-                raise click.UsageError(f"{path}: Invalid public key for {server.name!r}")
+                raise click.UsageError(f"{source}: Invalid public key for {server.name!r}")
             ed25519_servers.append(server)
     return ed25519_servers
 
@@ -375,15 +375,7 @@ def _print_impeachment_verdict(
     help="Rule for deciding which keys or operators to impeach",
 )
 @click.option("--show-candidates", is_flag=True, help="List all minimal explanations")
-@click.option(
-    "--servers",
-    "servers_path",
-    metavar="FILE",
-    type=click.Path(dir_okay=False, path_type=Path),
-    default=_DEFAULT_SERVERS,
-    show_default=True,
-    help="Path to the ecosystem JSON file",
-)
+@_servers_option
 @click.option("--allow-unlisted", is_flag=True, help="Accept verified keys outside the ecosystem")
 @click.pass_context
 def impeach(
@@ -391,14 +383,11 @@ def impeach(
     report: tuple[Path, ...],
     policy: roughly.impeachment.Policy,
     show_candidates: bool,
-    servers_path: Path,
+    servers_path: Path | None,
     allow_unlisted: bool,
 ) -> None:
     """Decide whom to impeach from signed reports (default: malfeasance_report.json)."""
-    allow_missing = (
-        allow_unlisted and ctx.get_parameter_source("servers_path") is ParameterSource.DEFAULT
-    )
-    servers = _load_impeachment_servers(servers_path, allow_missing=allow_missing)
+    servers = _load_impeachment_servers(servers_path)
     known_keys = {server.public_key for server in servers}
 
     key_pairs: set[roughly.impeachment.Pair[bytes]] = set()
@@ -410,7 +399,11 @@ def impeach(
             servers, by_operator=policy == "least-operators"
         )
     except (TypeError, ValueError) as exc:
-        raise click.UsageError(f"{servers_path}: {exc}") from exc
+        source = "bundled ecosystem"
+        if servers_path is not None:
+            source = str(servers_path)
+
+        raise click.UsageError(f"{source}: {exc}") from exc
 
     pairs = _group_pairs(groups_by_key, key_pairs)
     verdict = roughly.impeachment.decide(policy, pairs, show_candidates=show_candidates)

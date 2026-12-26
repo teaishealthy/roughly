@@ -7,6 +7,7 @@ import logging
 import os
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from importlib import resources
 from random import SystemRandom
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict, cast
 
@@ -120,6 +121,12 @@ def load_ecosystem(path: Path) -> list[Server]:
         data = json.load(f)
 
     return [Server.from_dict(item) for item in data["servers"]]
+
+
+def load_default_ecosystem() -> list[Server]:
+    """Load the bundled ecosystem JSON."""
+    with resources.as_file(resources.files("roughly").joinpath("ecosystem.json")) as path:
+        return load_ecosystem(path)
 
 
 def encode_public_key(public_key: bytes) -> str:

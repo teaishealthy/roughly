@@ -47,7 +47,7 @@ dev = [
 ]
 
 [tool.ruff]
-include = ["roughly/*"]
+include = ["roughly/*.py"]
 line-length = 100
 
 
