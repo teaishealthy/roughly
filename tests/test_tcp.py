@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from click.testing import CliRunner
 
-from roughly import cli, client, server, tags
+from roughly import cli, client, server, tags, transports
 from roughly.models import Message, Packet, Tag
 from roughly.shared import RFC_VERSION, ROUGHTIM
 
@@ -68,11 +68,11 @@ async def run_tcp_server(
     srv: server.Server,
     *,
     window_ms: float = 5.0,
-    max_msg_len: int = server.TCP_MAX_MSG_LEN,
-    read_timeout: float = server.TCP_READ_TIMEOUT,
-    connection_timeout: float = server.TCP_CONNECTION_TIMEOUT,
-    max_in_flight: int = server.TCP_MAX_IN_FLIGHT,
-    max_connections: int = server.TCP_MAX_CONNECTIONS,
+    max_msg_len: int = transports.TCP_MAX_MSG_LEN,
+    read_timeout: float = transports.TCP_READ_TIMEOUT,
+    connection_timeout: float = transports.TCP_CONNECTION_TIMEOUT,
+    max_in_flight: int = transports.TCP_MAX_IN_FLIGHT,
+    max_connections: int = transports.TCP_MAX_CONNECTIONS,
 ) -> AsyncIterator[tuple[str, int]]:
     tcp_server = await server._start_tcp_server(
         srv.queue,
@@ -252,7 +252,7 @@ async def test_tcp_ignore_keeps_connection_open(name: str, ignored: bytes) -> No
 
 def _closed_tcp_payloads() -> list[tuple[str, bytes]]:
     bad_magic = struct.pack("<QI", 0xDEADBEEF, 0)
-    oversized = struct.pack("<QI", ROUGHTIM, server.TCP_MAX_MSG_LEN + 1)
+    oversized = struct.pack("<QI", ROUGHTIM, transports.TCP_MAX_MSG_LEN + 1)
     truncated = struct.pack("<QI", ROUGHTIM, 64) + b"\x00" * 10
     bad_format = struct.pack("<QI", ROUGHTIM, 4) + struct.pack("<I", 0)
 
