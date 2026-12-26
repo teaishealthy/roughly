@@ -42,7 +42,7 @@ Then you can query a Roughtime server like so:
 roughly query time.teax.dev 2002 84pMADvKUcSOq5RNbVRjVrjiU16Dxo2XV2Qkm+4DRTg=
 ```
 
-The default Roughtime port is 5319. This example explicitly uses the server's configured port, 2002.
+The default Roughtime port is 5319. This example explicitly uses the server's configured port, 2002. Pass `--tcp` to query over TCP instead of UDP.
 
 Or run ecosystem queries using the bundled server list (or pass `--servers FILE`):
 
@@ -54,10 +54,9 @@ roughly status
 `roughly measure` groups servers with the same operator prefix. Each key without an operator label forms its own group.
 Measurement requires three reachable groups and randomly picks one server from each of three groups. See the naming convention under [Ecosystem](#ecosystem).
 
-#### Reviewing malfeasance reports
+#### Impeaching servers
 
-`roughly impeach` verifies reports offline and returns one verdict for the supplied evidence.
-It reads `malfeasance_report.json` by default. You can also pass several reports:
+If `roughly measure` finds a contradiction or someone hands you a `malfeasance_report.json`, you can (try to) figure out which servers are misbehaving using `roughly impeach`:
 
 ```bash
 roughly impeach --policy least-keys --show-candidates first.json second.json
@@ -65,11 +64,13 @@ roughly impeach --policy least-keys --show-candidates first.json second.json
 
 | Policy | Verdict rule |
 | --- | --- |
-| `direct-only` (default) | Impeach keys whose own signed responses contradict each other. |
-| `least-keys` | Impeach the unique smallest set of keys that accounts for all verified contradictions. |
-| `least-operators` | Apply the same rule to groups. Keys with the same operator prefix form a group, and each unlabeled key forms its own group. |
+| `direct-only` (default) | Impeach servers that contradicted themselves. |
+| `least-keys` | Impeach the unique smallest set of keys that explains all contradictions. |
+| `least-operators` | Same as `least-keys`, but groups keys by operators. |
 
-Standard output is one line by default. Read the verdict from the first word. For `IMPEACH`, parse the rest of the line as a JSON array of strings.
+Parsimony obviously doesn't guarantee correctness, but it gives you a starting point for further investigation; as the size of the next smallest explanation (disjoint from the minimum vertex cover) approaches the rest of the ecosystem, the likelihood of correctness increases and being wrong becomes more meaningless.
+
+Output is one line on stdout so it's easy to script around:
 
 | Output | Meaning |
 | --- | --- |
@@ -77,15 +78,11 @@ Standard output is one line by default. Read the verdict from the first word. Fo
 | `UNDECIDED` | Contradictions exist and the policy leaves attribution undecided. |
 | `CONSISTENT` | The reported times are consistent with receipt order. |
 
-Server targets use their ecosystem name when unique, or the base64 public key when no unique name is available. Duplicate public keys in the ecosystem are rejected.
+Server targets use their ecosystem name when unique, or the base64 public key when no unique name is available. Duplicate public keys in the ecosystem are rejected. Keys must appear in the bundled ecosystem (or `--servers FILE`) unless you pass `--allow-unlisted`.
 
-`--show-candidates` appends all explanations whose members are each needed to account for the contradictions.
-For A–B and A–C, the candidates are `{A}` and `{B, C}`, and `least-keys` impeaches A.
+Add `--show-candidates` to print all minimal explanations (for example, if A contradicts both B and C, the candidates are `{A}` and `{B, C}`, so `least-keys` blames A).
 
-Report keys must appear in the bundled ecosystem or the ecosystem file passed with `--servers FILE`.
-Use `--allow-unlisted` to accept keys outside the ecosystem.
-
-The exit code is `0` for an impeachment, `1` for an undecided verdict or no contradictions, and `2` for unusable input.
+Exit codes are `0` for an impeachment, `1` for consistent/undecided, and `2` for unusable input.
 
 #### Running a server
 
@@ -104,7 +101,7 @@ You can then run the server like so:
 ROUGHLY_PRIVATE_KEY="your_private_key_here" roughly -v serve
 ```
 
-By default, the server will bind to `0.0.0.0:5319`. You can change this using the `--host` and `--port` flags.
+By default, the server listens on both UDP and TCP at `0.0.0.0:5319` (pass `--no-tcp` for UDP only). You can change this with `--host` and `--port`; repeat `--port` (or separate ports with spaces in `ROUGHLY_PORT`) to bind multiple ports.
 I recommend running the server with verbose logging enabled (`-v`), so you can see incoming requests and debug any issues.
 Additionally you might want to consider turning off response greasing while testing using the `--no-grease` flag.
 
@@ -132,7 +129,7 @@ radius = response.signed_response.radius
 print(f"time: {midpoint} ± {radius}s")
 ```
 
-`send_request` verifies the response before returning. Any failure raises `roughly.errors.VerificationError`; malformed packets raise `PacketError`. Both inherit from `RoughtimeError`. Once you have a response, true time is somewhere in the range `[midpoint - radius, midpoint + radius]`.
+`send_request` verifies the response before returning (pass `protocol="tcp"` to query over TCP instead of UDP). Any failure raises `roughly.errors.VerificationError`; malformed packets raise `PacketError`. Both inherit from `RoughtimeError`. Once you have a response, true time is somewhere in the range `[midpoint - radius, midpoint + radius]`.
 
 An *ecosystem* is a list of servers a client can query.
 `roughly.ecosystem` provides a flow for querying them and checking for disagreement:
@@ -171,6 +168,8 @@ import roughly.server
 server = roughly.server.Server.create() # generates a fresh keypair
 await server.serve()
 ```
+
+`serve()` listens on both UDP and TCP on port 5319 by default; pass `ports=(...)` to bind multiple ports or `tcp=False` for UDP only.
 
 The reason to use the library directly instead of the CLI is that both `roughly.server.Server` and `roughly.server.UDPHandler` are designed to be extended. A sample use case is a deliberately malfeasant server:
 
