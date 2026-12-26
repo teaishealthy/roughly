@@ -1,6 +1,6 @@
 [project]
 name = "roughly"
-version = "0.4.0"
+version = "0.5.0"
 description = "An asynchronous Roughtime implementation for Python"
 readme = "README.md"
 license = "MIT"
@@ -112,5 +112,5 @@ log_cli = true
 log_cli_level = "DEBUG"
 
 [build-system]
-requires = ["uv_build>=0.12.3,<0.13"]
+requires = ["uv_build>=0.14.0,<0.15"]
 build-backend = "uv_build"
