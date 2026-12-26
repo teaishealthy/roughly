@@ -32,6 +32,6 @@ WORKDIR /app
 ENV PYTHONPATH=/app/deps
 ENV PYTHONUNBUFFERED=1
 
-EXPOSE 5319/udp
+EXPOSE 5319/udp 5319/tcp
 
 CMD ["-m", "roughly.cli", "-v", "serve"]
