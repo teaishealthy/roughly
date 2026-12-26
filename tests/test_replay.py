@@ -14,6 +14,7 @@ import roughly.models
 import roughly.server
 import roughly.shared
 import roughly.tags
+from tests.helpers import wire_udp
 
 PRIVATE_KEY = base64.b64decode("BuXi3Chpe7Nj3gCXavLUIoGbxngyrWVa3pYIHswbzbU=")
 PUBLIC_KEY = base64.b64decode("Ixu7gqjJ9TU6IxsO8wxZxAFT5te6FcZZQq5vXFl35JE=")
@@ -90,11 +91,8 @@ def test_replay_client(packet: PacketEntry) -> None:
 
 @pytest.mark.parametrize("packet", PACKETS[SERVER], ids=lambda p: f"server-{p['other']}")
 def test_replay_server(packet: PacketEntry) -> None:
-    async def noop(result: bytes | roughly.server.DropAction) -> None:
-        del result
-
     server = roughly.server.Server.create(private_key=PRIVATE_KEY)
-    wire = roughly.server.WireRequest(data=packet["request"], protocol="udp", complete=noop)
+    wire = wire_udp(packet["request"])
 
     req = roughly.server.Request.from_bytes(wire)
     assert req is not None, "Captured request missing mandatory tag"

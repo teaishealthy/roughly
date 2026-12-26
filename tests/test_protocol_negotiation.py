@@ -2,6 +2,7 @@ import pytest
 
 from roughly import client, server
 from roughly.shared import DRAFT_VERSION_ZERO, RFC_VERSION
+from tests.helpers import wire_udp
 
 DRAFT_12 = DRAFT_VERSION_ZERO | 12
 DRAFT_14 = DRAFT_VERSION_ZERO | 14
@@ -47,12 +48,9 @@ def test_negotiated_version_roundtrip(
     server_versions: tuple[int, ...] | None,
     expected: int,
 ) -> None:
-    async def noop(result: bytes | server.DropAction) -> None:
-        del result
-
     srv = server.Server.create(versions=server_versions)
     raw = client.build_request(versions=client_versions).dump()
-    response = srv.handle_batch((server.WireRequest(data=raw, protocol="udp", complete=noop),))[0]
+    response = srv.handle_batch((wire_udp(raw),))[0]
     assert isinstance(response, bytes)
     verified = client.VerifiableResponse.from_packet(raw=response, request=raw)
     assert verified.version == expected

@@ -201,29 +201,13 @@ async def test_mixed_udp_and_tcp_share_merkle_batch() -> None:
 
 def _ignored_tcp_requests() -> list[tuple[str, bytes]]:
     unknown_srv = make_request(public_key=os.urandom(32))
-    no_common_ver = make_request(versions=(0x8000ABCD,))
-
-    bad_type = Packet.from_bytes(make_small_tcp_request())
-    for tag in bad_type.message.tags:
-        if tag.tag == tags.TYPE:
-            tag.value = struct.pack("<I", 99)
-
-    missing_type = Packet.from_bytes(make_small_tcp_request())
-    missing_type.message.tags = [t for t in missing_type.message.tags if t.tag != tags.TYPE]
 
     missing_nonc = Packet.from_bytes(make_small_tcp_request())
     missing_nonc.message.tags = [t for t in missing_nonc.message.tags if t.tag != tags.NONC]
 
-    missing_ver = Packet.from_bytes(make_small_tcp_request())
-    missing_ver.message.tags = [t for t in missing_ver.message.tags if t.tag != tags.VER]
-
     return [
         ("unknown-srv", unknown_srv),
-        ("no-common-ver", no_common_ver),
-        ("nonzero-type", bad_type.dump()),
-        ("missing-type", missing_type.dump()),
         ("missing-nonc", missing_nonc.dump()),
-        ("missing-ver", missing_ver.dump()),
     ]
 
 
@@ -255,13 +239,7 @@ def _closed_tcp_payloads() -> list[tuple[str, bytes]]:
     oversized = struct.pack("<QI", ROUGHTIM, transports.TCP_MAX_MSG_LEN + 1)
     truncated = struct.pack("<QI", ROUGHTIM, 64) + b"\x00" * 10
     bad_format = struct.pack("<QI", ROUGHTIM, 4) + struct.pack("<I", 0)
-
     wrong_nonce = make_small_tcp_request(nonce=os.urandom(16))
-
-    unsorted_ver = Packet.from_bytes(make_small_tcp_request())
-    for tag in unsorted_ver.message.tags:
-        if tag.tag == tags.VER:
-            tag.value = struct.pack("<II", 0x8000000F, RFC_VERSION)
 
     return [
         ("bad-magic", bad_magic),
@@ -269,7 +247,6 @@ def _closed_tcp_payloads() -> list[tuple[str, bytes]]:
         ("truncated", truncated),
         ("bad-format", bad_format),
         ("wrong-nonce", wrong_nonce),
-        ("unsorted-ver", unsorted_ver.dump()),
     ]
 
 

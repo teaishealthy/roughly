@@ -12,6 +12,7 @@ from roughly import client, server, tags
 from roughly.errors import RoughtimeError
 from roughly.models import Message, Packet, Tag
 from roughly.shared import DRAFT_VERSION_ZERO, PACKET_SIZE, ROUGHTIM
+from tests.helpers import wire_udp
 
 DRAFT_15 = DRAFT_VERSION_ZERO | 15
 VERS_15 = tuple(server.build_supported_versions(12, 15))
@@ -25,14 +26,6 @@ def make_server() -> server.Server:
 
 def make_request() -> bytes:
     return client.build_request(versions=VERS_15).dump()
-
-
-async def _noop(result: bytes | server.DropAction) -> None:
-    del result
-
-
-def wire_udp(data: bytes) -> server.WireRequest:
-    return server.WireRequest(data=data, protocol="udp", complete=_noop)
 
 
 def frame(message: bytes) -> bytes:

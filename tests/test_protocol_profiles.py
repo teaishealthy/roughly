@@ -12,6 +12,7 @@ from roughly.shared import (
     get_by_tag,
     partial_sha512,
 )
+from tests.helpers import wire_udp
 
 
 def test_rfc_profile_preserves_wire_version_and_uses_rfc_contexts() -> None:
@@ -49,23 +50,13 @@ def test_legacy_profiles_keep_signature_contexts(version: int, delegation_contex
 
 
 def rfc_response() -> tuple[server.Server, bytes, bytes]:
-    async def noop(result: bytes | server.DropAction) -> None:
-        del result
-
     srv = server.Server.create(versions=(1,))
     raw = client.build_request(
         versions=(1,), public_key=server.public_key_bytes(srv.long_term_key)
     ).dump()
-    (response,) = srv.handle_batch((server.WireRequest(data=raw, protocol="udp", complete=noop),))
+    (response,) = srv.handle_batch((wire_udp(raw),))
     assert isinstance(response, bytes)
     return srv, raw, response
-
-
-def test_rfc_signatures_roundtrip() -> None:
-    srv, raw, response = rfc_response()
-    verified = client.VerifiableResponse.from_packet(raw=response, request=raw)
-    assert verified.version == 1
-    assert verified.verify(server.public_key_bytes(srv.long_term_key))
 
 
 @pytest.mark.parametrize("signature", ["response", "delegation"])

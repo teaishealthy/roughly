@@ -10,6 +10,7 @@ from cryptography.exceptions import InvalidSignature
 from roughly import client, server, tags
 from roughly.models import Message, Packet, SignedResponse, Tag
 from roughly.shared import DRAFT_VERSION_ZERO, RFC_VERSION, ProtocolProfile, get_by_tag
+from tests.helpers import wire_udp as _wire_udp
 
 PRIVATE_KEY = base64.b64decode("BuXi3Chpe7Nj3gCXavLUIoGbxngyrWVa3pYIHswbzbU=")
 DRAFT_14 = DRAFT_VERSION_ZERO | 14
@@ -18,14 +19,6 @@ PROFILE_14 = ProtocolProfile.from_version(DRAFT_14)
 
 def _make_server(**kwargs: object) -> server.Server:
     return server.Server.create(private_key=PRIVATE_KEY, **kwargs)  # pyright: ignore[reportArgumentType]
-
-
-async def _noop(result: bytes | server.DropAction) -> None:
-    del result
-
-
-def _wire_udp(data: bytes) -> server.WireRequest:
-    return server.WireRequest(data=data, protocol="udp", complete=_noop)
 
 
 def _make_response_message(srv: server.Server, profile: ProtocolProfile = PROFILE_14) -> Message:

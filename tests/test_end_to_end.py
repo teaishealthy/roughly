@@ -14,6 +14,7 @@ import pytest_asyncio
 from roughly import client, ecosystem, server
 from roughly.errors import RoughtimeError
 from roughly.shared import RFC_VERSION
+from tests.helpers import run_udp_server
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator
@@ -22,12 +23,7 @@ if TYPE_CHECKING:
 @contextlib.asynccontextmanager
 async def run_server() -> AsyncIterator[ecosystem.Server]:
     config = server.Server.create()
-    transport = await server._start_udp_server(
-        lambda: server.UDPHandler(config), host="127.0.0.1", port=0
-    )
-    batch_task = asyncio.create_task(config._batch_processor(window_ms=config.window_ms))
-    host, port = transport.get_extra_info("sockname")
-    try:
+    async with run_udp_server(config) as (host, port):
         yield ecosystem.Server(
             name=f"localhost-{port}",
             version=RFC_VERSION,
@@ -35,11 +31,6 @@ async def run_server() -> AsyncIterator[ecosystem.Server]:
             public_key=server.public_key_bytes(config.long_term_key),
             addresses=[ecosystem.Address("udp", f"{host}:{port}")],
         )
-    finally:
-        batch_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await batch_task
-        transport.close()
 
 
 @pytest_asyncio.fixture

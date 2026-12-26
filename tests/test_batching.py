@@ -11,6 +11,7 @@ import pytest
 import roughly.client
 import roughly.server
 from roughly.shared import DRAFT_VERSION_ZERO, ProtocolProfile
+from tests.helpers import run_udp_server, wire_udp
 
 VERS_11 = (DRAFT_VERSION_ZERO | 10, DRAFT_VERSION_ZERO | 11)
 VERS_15 = tuple(roughly.server.build_supported_versions(12, 15))
@@ -18,14 +19,6 @@ VERS_15 = tuple(roughly.server.build_supported_versions(12, 15))
 
 def make_request(versions: tuple[int, ...]) -> bytes:
     return roughly.client.build_request(versions=versions).dump()
-
-
-async def _noop(result: bytes | roughly.server.DropAction) -> None:
-    del result
-
-
-def wire_udp(data: bytes) -> roughly.server.WireRequest:
-    return roughly.server.WireRequest(data=data, protocol="udp", complete=_noop)
 
 
 def test_empty_batch() -> None:
@@ -188,17 +181,11 @@ async def test_udp_batch(size: int, window_ms: float) -> None:
     server = roughly.server.Server.create()
     raws = [make_request(VERS_15) for _ in range(size)]
 
-    transport = await roughly.server._start_udp_server(
-        lambda: roughly.server.UDPHandler(server),
-        host="127.0.0.1",
-        port=0,
-    )
-    batch_task = asyncio.create_task(server._batch_processor(window_ms=window_ms))
-    try:
+    async with run_udp_server(server, window_ms=window_ms) as addr:
         loop = asyncio.get_running_loop()
         recv_transport, protocol = await loop.create_datagram_endpoint(
             roughly.client.QueueDatagramProtocol,
-            remote_addr=transport.get_extra_info("sockname"),
+            remote_addr=addr,
         )
         try:
             for raw in raws:
@@ -211,8 +198,3 @@ async def test_udp_batch(size: int, window_ms: float) -> None:
 
         verified = verify_batch(server, raws, responses)
         assert len({response.signed_response.root for response in verified}) == 1
-    finally:
-        batch_task.cancel()
-        with suppress(asyncio.CancelledError):
-            await batch_task
-        transport.close()

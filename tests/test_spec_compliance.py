@@ -18,6 +18,7 @@ from roughly.shared import (
     get_by_tag,
     partial_sha512,
 )
+from tests.helpers import wire_udp
 
 DRAFT_15 = DRAFT_VERSION_ZERO | 15
 DRAFT_14 = DRAFT_VERSION_ZERO | 14
@@ -36,14 +37,6 @@ def make_request(
     public_key: bytes | None = None,
 ) -> bytes:
     return client.build_request(versions=versions, nonce=nonce, public_key=public_key).dump()
-
-
-async def _noop(result: bytes | server.DropAction) -> None:
-    del result
-
-
-def wire_udp(data: bytes) -> server.WireRequest:
-    return server.WireRequest(data=data, protocol="udp", complete=_noop)
 
 
 def roundtrip(srv: server.Server, raw: bytes) -> bytes:

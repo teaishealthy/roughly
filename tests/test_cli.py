@@ -19,6 +19,7 @@ import roughly.client
 import roughly.ecosystem
 import roughly.errors
 import roughly.server
+from tests.helpers import run_udp_server
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Iterator
@@ -41,20 +42,9 @@ def background_server(port: int, private_key: bytes = ROUGHLY_PRIVATE_KEY) -> It
 
     async def main() -> None:
         server = roughly.server.Server.create(private_key=private_key)
-        transport = await roughly.server._start_udp_server(
-            lambda: roughly.server.UDPHandler(server),
-            host="127.0.0.1",
-            port=port,
-        )
-        batch_task = asyncio.create_task(server._batch_processor(window_ms=server.window_ms))
-        ready.set()
-        try:
+        async with run_udp_server(server, port=port):
+            ready.set()
             await stop.wait()
-        finally:
-            batch_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await batch_task
-            transport.close()
 
     def run() -> None:
         asyncio.set_event_loop(loop)
