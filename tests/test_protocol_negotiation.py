@@ -47,10 +47,13 @@ def test_negotiated_version_roundtrip(
     server_versions: tuple[int, ...] | None,
     expected: int,
 ) -> None:
+    async def noop(result: bytes | server.DropAction) -> None:
+        del result
+
     srv = server.Server.create(versions=server_versions)
     raw = client.build_request(versions=client_versions).dump()
-    response = server.handle_batch(srv, (raw,))[0]
-    assert response is not None
+    response = srv.handle_batch((server.WireRequest(data=raw, protocol="udp", complete=noop),))[0]
+    assert isinstance(response, bytes)
     verified = client.VerifiableResponse.from_packet(raw=response, request=raw)
     assert verified.version == expected
     assert verified.verify(server.public_key_bytes(srv.long_term_key))

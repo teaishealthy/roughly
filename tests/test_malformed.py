@@ -27,6 +27,14 @@ def make_request() -> bytes:
     return client.build_request(versions=VERS_15).dump()
 
 
+async def _noop(result: bytes | server.DropAction) -> None:
+    del result
+
+
+def wire_udp(data: bytes) -> server.WireRequest:
+    return server.WireRequest(data=data, protocol="udp", complete=_noop)
+
+
 def frame(message: bytes) -> bytes:
     """Frame a message into a full-size packet the server will not drop as too small.
 
@@ -82,21 +90,26 @@ def test_short_packet_raises_roughtime_error(length: int) -> None:
         Packet.from_bytes(b"\x00" * length)
 
 
-@pytest.mark.parametrize("data", MALFORMED_MESSAGES.values(), ids=list(MALFORMED_MESSAGES))
-def test_server_drops_malformed_message_without_raising(data: bytes) -> None:
+@pytest.mark.parametrize("name,data", list(MALFORMED_MESSAGES.items()), ids=list(MALFORMED_MESSAGES))
+def test_server_drops_malformed_message_without_raising(name: str, data: bytes) -> None:
     srv = make_server()
-    assert server.handle_batch(srv, (frame(data),)) == [None]
+    # frame() zero-pads to PACKET_SIZE, which makes unaligned_values a valid 1-tag (TYPE-only)
+    # message missing VER/NONC -> IGNORE.
+    expected = server.DropAction.IGNORE if name == "unaligned_values" else server.DropAction.CLOSE
+    assert srv.handle_batch((wire_udp(frame(data)),)) == [expected]
 
 
 @pytest.mark.parametrize(
-    ("tag_id", "value"),
+    ("tag_id", "value", "expected"),
     [
-        (tags.TYPE, b"\x00" * 8),
-        (tags.TYPE, b""),
-        (tags.VER, b""),
+        (tags.TYPE, b"\x00" * 8, server.DropAction.CLOSE),
+        (tags.TYPE, b"", server.DropAction.CLOSE),
+        (tags.VER, b"", server.DropAction.IGNORE),
     ],
 )
-def test_server_drops_request_with_wrong_sized_scalar(tag_id: int, value: bytes) -> None:
+def test_server_drops_request_with_wrong_sized_scalar(
+    tag_id: int, value: bytes, expected: server.DropAction
+) -> None:
     """A wrong-length TYPE/VER value must not reach struct.unpack unchecked."""
     srv = make_server()
     msg = Message(
@@ -110,15 +123,15 @@ def test_server_drops_request_with_wrong_sized_scalar(tag_id: int, value: bytes)
         if tag.tag == tag_id:
             tag.value = value
     msg.prepare()
-    assert server.handle_batch(srv, (Packet(message=msg).dump(),)) == [None]
+    assert srv.handle_batch((wire_udp(Packet(message=msg).dump()),)) == [expected]
 
 
 def test_response_with_certificate_missing_dele_raises_roughtime_error() -> None:
     """A CERT without DELE is malformed input, not a broken internal invariant."""
     srv = make_server()
     request = make_request()
-    raw = server.handle_batch(srv, (request,))[0]
-    assert raw is not None
+    raw = srv.handle_batch((wire_udp(request),))[0]
+    assert isinstance(raw, bytes)
 
     packet = Packet.from_bytes(raw)
     for tag in packet.message.tags:
@@ -133,8 +146,8 @@ def test_fuzzed_responses_never_escape_as_non_roughtime_errors() -> None:
     """Bit-flipped responses must surface as RoughtimeError for the client too."""
     srv = make_server()
     request = make_request()
-    base = server.handle_batch(srv, (request,))[0]
-    assert base is not None
+    base = srv.handle_batch((wire_udp(request),))[0]
+    assert isinstance(base, bytes)
     public_key = server.public_key_bytes(PRIVATE_KEY)
     rng = random.Random(7)  # noqa: S311
 
@@ -164,4 +177,4 @@ def test_fuzzed_requests_never_escape_handle_batch() -> None:
                 mutated[12 + rng.randrange(64)] = rng.getrandbits(8)
             data = bytes(mutated)
 
-        assert server.handle_batch(srv, (data,)) is not None
+        assert srv.handle_batch((wire_udp(data),)) is not None

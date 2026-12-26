@@ -1,0 +1,430 @@
+"""Tests for TCP server framing, pipelining, DropAction semantics, and DoS limits."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import os
+import struct
+from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from click.testing import CliRunner
+
+from roughly import cli, client, server, tags
+from roughly.models import Message, Packet, Tag
+from roughly.shared import RFC_VERSION, ROUGHTIM
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
+
+def make_small_tcp_request(
+    *,
+    versions: tuple[int, ...] = (RFC_VERSION,),
+    public_key: bytes | None = None,
+    nonce: bytes | None = None,
+) -> bytes:
+    """Build a framed Roughtime request without UDP's 1024-byte ZZZZ padding."""
+    tag_list = [
+        Tag(tag=tags.VER, value=b"".join(struct.pack("<I", v) for v in versions)),
+        Tag(tag=tags.NONC, value=nonce if nonce is not None else os.urandom(32)),
+        Tag(tag=tags.TYPE, value=struct.pack("<I", tags.TYPE_REQUEST)),
+    ]
+    if public_key is not None:
+        tag_list.append(Tag(tag=tags.SRV, value=server.srv_hash(server.load_key(public_key))))
+    message = Message(tags=tag_list)
+    message.tags.sort(key=lambda t: t.tag)
+    return Packet(message=message).dump()
+
+
+def make_request(
+    *,
+    versions: tuple[int, ...] = (RFC_VERSION,),
+    public_key: bytes | None = None,
+    nonce: bytes | None = None,
+) -> bytes:
+    return client.build_request(versions=versions, public_key=public_key, nonce=nonce).dump()
+
+
+async def read_packet(reader: asyncio.StreamReader, *, timeout: float = 2.0) -> bytes:
+    async with asyncio.timeout(timeout):
+        header = await reader.readexactly(Packet.header_size)
+        magic, msg_len = struct.unpack("<QI", header)
+        assert magic == Packet.magic
+        body = await reader.readexactly(msg_len)
+        return header + body
+
+
+async def assert_eof(reader: asyncio.StreamReader, *, timeout: float = 2.0) -> None:
+    async with asyncio.timeout(timeout):
+        data = await reader.read(1)
+    assert data == b"", f"Expected connection close (EOF), got {data!r}"
+
+
+@contextlib.asynccontextmanager
+async def run_tcp_server(
+    srv: server.Server,
+    *,
+    window_ms: float = 5.0,
+    max_msg_len: int = server.TCP_MAX_MSG_LEN,
+    read_timeout: float = server.TCP_READ_TIMEOUT,
+    connection_timeout: float = server.TCP_CONNECTION_TIMEOUT,
+    max_in_flight: int = server.TCP_MAX_IN_FLIGHT,
+    max_connections: int = server.TCP_MAX_CONNECTIONS,
+) -> AsyncIterator[tuple[str, int]]:
+    tcp_server = await server._start_tcp_server(
+        srv.queue,
+        "127.0.0.1",
+        0,
+        max_msg_len=max_msg_len,
+        read_timeout=read_timeout,
+        connection_timeout=connection_timeout,
+        max_in_flight=max_in_flight,
+        max_connections=max_connections,
+    )
+    batch_task = asyncio.create_task(srv._batch_processor(window_ms=window_ms))
+    host, port = tcp_server.sockets[0].getsockname()[:2]
+    try:
+        yield host, port
+    finally:
+        tcp_server.close()
+        batch_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await batch_task
+        await tcp_server.wait_closed()
+
+
+async def _close_writer(writer: asyncio.StreamWriter) -> None:
+    writer.close()
+    with contextlib.suppress(OSError):
+        await writer.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_tcp_roundtrip_and_small_request() -> None:
+    srv = server.Server.create()
+    pubkey = server.public_key_bytes(srv.long_term_key)
+    request = make_small_tcp_request()
+    assert len(request) < 1024
+
+    async with run_tcp_server(srv) as (host, port):
+        reader, writer = await asyncio.open_connection(host, port)
+        try:
+            writer.write(request)
+            await writer.drain()
+            raw = await read_packet(reader)
+        finally:
+            await _close_writer(writer)
+
+    assert len(raw) > len(request)
+    verified = client.VerifiableResponse.from_packet(raw=raw, request=request)
+    assert verified.verify(pubkey)
+
+
+@pytest.mark.asyncio
+async def test_tcp_pipelined_requests_and_clean_eof_drain() -> None:
+    srv = server.Server.create()
+    pubkey = server.public_key_bytes(srv.long_term_key)
+    requests = [make_small_tcp_request() for _ in range(4)]
+
+    async with run_tcp_server(srv, window_ms=20.0) as (host, port):
+        reader, writer = await asyncio.open_connection(host, port)
+        try:
+            for req in requests:
+                writer.write(req)
+            await writer.drain()
+            writer.write_eof()
+
+            responses = [await read_packet(reader) for _ in requests]
+            await assert_eof(reader)
+        finally:
+            await _close_writer(writer)
+
+    verified = [
+        client.VerifiableResponse.from_packet(raw=resp, request=req)
+        for req, resp in zip(requests, responses, strict=True)
+    ]
+    for resp in verified:
+        assert resp.verify(pubkey)
+    assert len({resp.signed_response.root for resp in verified}) == 1
+
+
+@pytest.mark.asyncio
+async def test_mixed_udp_and_tcp_share_merkle_batch() -> None:
+    srv = server.Server.create()
+    pubkey = server.public_key_bytes(srv.long_term_key)
+    udp_req = make_request()
+    tcp_req = make_small_tcp_request()
+
+    udp_transport = await server._start_udp_server(
+        lambda: server.UDPHandler(srv), host="127.0.0.1", port=0
+    )
+    udp_addr = udp_transport.get_extra_info("sockname")
+    tcp_server = await server._start_tcp_server(srv.queue, "127.0.0.1", 0)
+    tcp_host, tcp_port = tcp_server.sockets[0].getsockname()[:2]
+    batch_task = asyncio.create_task(srv._batch_processor(window_ms=30.0))
+
+    try:
+        loop = asyncio.get_running_loop()
+        client_transport, protocol = await loop.create_datagram_endpoint(
+            client.QueueDatagramProtocol, remote_addr=udp_addr
+        )
+        reader, writer = await asyncio.open_connection(tcp_host, tcp_port)
+        try:
+            client_transport.sendto(udp_req)
+            writer.write(tcp_req)
+            await writer.drain()
+
+            udp_raw, tcp_raw = await asyncio.gather(
+                asyncio.wait_for(protocol.recv(), timeout=2.0),
+                read_packet(reader),
+            )
+        finally:
+            client_transport.close()
+            await _close_writer(writer)
+    finally:
+        tcp_server.close()
+        batch_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await batch_task
+        await tcp_server.wait_closed()
+        udp_transport.close()
+
+    udp_resp = client.VerifiableResponse.from_packet(raw=udp_raw, request=udp_req)
+    tcp_resp = client.VerifiableResponse.from_packet(raw=tcp_raw, request=tcp_req)
+    assert udp_resp.verify(pubkey)
+    assert tcp_resp.verify(pubkey)
+    assert udp_resp.signed_response.root == tcp_resp.signed_response.root
+
+
+def _ignored_tcp_requests() -> list[tuple[str, bytes]]:
+    unknown_srv = make_request(public_key=os.urandom(32))
+    no_common_ver = make_request(versions=(0x8000ABCD,))
+
+    bad_type = Packet.from_bytes(make_small_tcp_request())
+    for tag in bad_type.message.tags:
+        if tag.tag == tags.TYPE:
+            tag.value = struct.pack("<I", 99)
+
+    missing_type = Packet.from_bytes(make_small_tcp_request())
+    missing_type.message.tags = [t for t in missing_type.message.tags if t.tag != tags.TYPE]
+
+    missing_nonc = Packet.from_bytes(make_small_tcp_request())
+    missing_nonc.message.tags = [t for t in missing_nonc.message.tags if t.tag != tags.NONC]
+
+    missing_ver = Packet.from_bytes(make_small_tcp_request())
+    missing_ver.message.tags = [t for t in missing_ver.message.tags if t.tag != tags.VER]
+
+    return [
+        ("unknown-srv", unknown_srv),
+        ("no-common-ver", no_common_ver),
+        ("nonzero-type", bad_type.dump()),
+        ("missing-type", missing_type.dump()),
+        ("missing-nonc", missing_nonc.dump()),
+        ("missing-ver", missing_ver.dump()),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("name", "ignored"), _ignored_tcp_requests(), ids=lambda x: x)
+async def test_tcp_ignore_keeps_connection_open(name: str, ignored: bytes) -> None:
+    del name
+    srv = server.Server.create()
+    pubkey = server.public_key_bytes(srv.long_term_key)
+    valid = make_small_tcp_request()
+
+    async with run_tcp_server(srv) as (host, port):
+        reader, writer = await asyncio.open_connection(host, port)
+        try:
+            writer.write(ignored)
+            await writer.drain()
+            # Follow immediately with a valid request on the same connection.
+            writer.write(valid)
+            await writer.drain()
+            raw = await read_packet(reader)
+        finally:
+            await _close_writer(writer)
+
+    assert client.VerifiableResponse.from_packet(raw=raw, request=valid).verify(pubkey)
+
+
+def _closed_tcp_payloads() -> list[tuple[str, bytes]]:
+    bad_magic = struct.pack("<QI", 0xDEADBEEF, 0)
+    oversized = struct.pack("<QI", ROUGHTIM, server.TCP_MAX_MSG_LEN + 1)
+    truncated = struct.pack("<QI", ROUGHTIM, 64) + b"\x00" * 10
+    bad_format = struct.pack("<QI", ROUGHTIM, 4) + struct.pack("<I", 0)
+
+    wrong_nonce = make_small_tcp_request(nonce=os.urandom(16))
+
+    unsorted_ver = Packet.from_bytes(make_small_tcp_request())
+    for tag in unsorted_ver.message.tags:
+        if tag.tag == tags.VER:
+            tag.value = struct.pack("<II", 0x8000000F, RFC_VERSION)
+
+    return [
+        ("bad-magic", bad_magic),
+        ("oversized", oversized),
+        ("truncated", truncated),
+        ("bad-format", bad_format),
+        ("wrong-nonce", wrong_nonce),
+        ("unsorted-ver", unsorted_ver.dump()),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("name", "payload"), _closed_tcp_payloads(), ids=lambda x: x)
+async def test_tcp_close_on_protocol_errors(name: str, payload: bytes) -> None:
+    srv = server.Server.create()
+    async with run_tcp_server(srv) as (host, port):
+        reader, writer = await asyncio.open_connection(host, port)
+        try:
+            writer.write(payload)
+            await writer.drain()
+            if name == "truncated":
+                writer.write_eof()
+            await assert_eof(reader)
+        finally:
+            await _close_writer(writer)
+
+
+@pytest.mark.asyncio
+async def test_tcp_read_timeout_closes_connection() -> None:
+    srv = server.Server.create()
+    async with run_tcp_server(srv, read_timeout=0.05) as (host, port):
+        reader, writer = await asyncio.open_connection(host, port)
+        try:
+            # Trickle a partial header and stall.
+            writer.write(struct.pack("<Q", ROUGHTIM))
+            await writer.drain()
+            await assert_eof(reader, timeout=1.0)
+        finally:
+            await _close_writer(writer)
+
+
+@pytest.mark.asyncio
+async def test_tcp_connection_timeout_closes_connection() -> None:
+    srv = server.Server.create()
+    pubkey = server.public_key_bytes(srv.long_term_key)
+    async with run_tcp_server(srv, read_timeout=0.5, connection_timeout=0.12) as (host, port):
+        reader, writer = await asyncio.open_connection(host, port)
+        try:
+            req = make_small_tcp_request()
+            writer.write(req)
+            await writer.drain()
+            resp = await read_packet(reader)
+            assert client.VerifiableResponse.from_packet(raw=resp, request=req).verify(pubkey)
+            await assert_eof(reader, timeout=1.0)
+        finally:
+            await _close_writer(writer)
+
+
+@pytest.mark.asyncio
+async def test_tcp_max_in_flight_overflow_closes_connection() -> None:
+    srv = server.Server.create()
+    max_in_flight = 2
+    # Do not start batch_processor so requests remain in flight.
+    tcp_server = await server._start_tcp_server(
+        srv.queue, "127.0.0.1", 0, max_in_flight=max_in_flight
+    )
+    host, port = tcp_server.sockets[0].getsockname()[:2]
+    try:
+        reader, writer = await asyncio.open_connection(host, port)
+        try:
+            for _ in range(max_in_flight + 1):
+                writer.write(make_small_tcp_request())
+            await writer.drain()
+            await assert_eof(reader, timeout=1.0)
+        finally:
+            await _close_writer(writer)
+    finally:
+        tcp_server.close()
+        await tcp_server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_tcp_max_connections_rejects_excess() -> None:
+    srv = server.Server.create()
+    async with run_tcp_server(srv, max_connections=1, read_timeout=1.0) as (host, port):
+        first_reader, first_writer = await asyncio.open_connection(host, port)
+        second_reader, second_writer = await asyncio.open_connection(host, port)
+        try:
+            await assert_eof(second_reader, timeout=1.0)
+            req = make_small_tcp_request()
+            first_writer.write(req)
+            await first_writer.drain()
+            raw = await read_packet(first_reader)
+            assert client.VerifiableResponse.from_packet(raw=raw, request=req).verify(
+                server.public_key_bytes(srv.long_term_key)
+            )
+        finally:
+            await _close_writer(first_writer)
+            await _close_writer(second_writer)
+
+
+@pytest.mark.asyncio
+async def test_tcp_batch_exception_closes_connection_cleanly() -> None:
+    srv = server.Server.create()
+    async with run_tcp_server(srv) as (host, port):
+        reader, writer = await asyncio.open_connection(host, port)
+        try:
+            with patch.object(srv, "handle_batch", side_effect=RuntimeError("boom")):
+                writer.write(make_small_tcp_request())
+                await writer.drain()
+                await assert_eof(reader, timeout=1.0)
+        finally:
+            await _close_writer(writer)
+
+
+@pytest.mark.asyncio
+async def test_tcp_client_disconnect_while_queued_does_not_break_batcher() -> None:
+    srv = server.Server.create()
+    pubkey = server.public_key_bytes(srv.long_term_key)
+
+    async with run_tcp_server(srv, window_ms=30.0) as (host, port):
+        _, writer1 = await asyncio.open_connection(host, port)
+        writer1.write(make_small_tcp_request())
+        await writer1.drain()
+        await _close_writer(writer1)
+
+        reader2, writer2 = await asyncio.open_connection(host, port)
+        try:
+            req2 = make_small_tcp_request()
+            writer2.write(req2)
+            await writer2.drain()
+            raw2 = await read_packet(reader2)
+        finally:
+            await _close_writer(writer2)
+
+    assert client.VerifiableResponse.from_packet(raw=raw2, request=req2).verify(pubkey)
+
+
+@pytest.mark.asyncio
+async def test_server_serve_respects_tcp_false() -> None:
+    srv = server.Server.create()
+    udp_transport = MagicMock()
+    udp_transport.get_extra_info.return_value = ("127.0.0.1", 5319)
+    mock_udp = AsyncMock(return_value=udp_transport)
+    mock_tcp = AsyncMock()
+    with (
+        patch.object(server, "_start_udp_server", mock_udp),
+        patch.object(server, "_start_tcp_server", mock_tcp),
+    ):
+        task = asyncio.create_task(srv.serve("127.0.0.1", 0, tcp=False))
+        await asyncio.sleep(0.02)
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    mock_udp.assert_awaited_once()
+    mock_tcp.assert_not_awaited()
+
+
+def test_cli_serve_no_tcp_flag() -> None:
+    runner = CliRunner()
+    serve_mock = AsyncMock()
+    with patch.object(server.Server, "serve", serve_mock):
+        result = runner.invoke(cli.cli, ["serve", "--no-tcp", "--port", "5319"])
+    assert result.exit_code == 0, result.output
+    serve_mock.assert_awaited_once_with("0.0.0.0", 5319, tcp=False)  # noqa: S104

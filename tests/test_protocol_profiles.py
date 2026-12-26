@@ -48,30 +48,21 @@ def test_legacy_profiles_keep_signature_contexts(version: int, delegation_contex
     assert profile.delegation_context == delegation_context
 
 
-def rfc_response(*, batched: bool) -> tuple[server.Server, bytes, bytes]:
+def rfc_response() -> tuple[server.Server, bytes, bytes]:
+    async def noop(result: bytes | server.DropAction) -> None:
+        del result
+
     srv = server.Server.create(versions=(1,))
     raw = client.build_request(
         versions=(1,), public_key=server.public_key_bytes(srv.long_term_key)
     ).dump()
-    if batched:
-        response = server.handle_batch(srv, (raw,))[0]
-        assert response is not None
-    else:
-        response = server.build_response(
-            srv,
-            nonce=server.Request.from_bytes(raw).nonce,
-            profile=ProtocolProfile.from_version(1),
-            midpoint=srv.get_time(),
-            root=partial_sha512(b"\x00" + raw),
-            path=[],
-            index=0,
-        )
+    (response,) = srv.handle_batch((server.WireRequest(data=raw, protocol="udp", complete=noop),))
+    assert isinstance(response, bytes)
     return srv, raw, response
 
 
-@pytest.mark.parametrize("batched", [False, True])
-def test_rfc_signatures_roundtrip(*, batched: bool) -> None:
-    srv, raw, response = rfc_response(batched=batched)
+def test_rfc_signatures_roundtrip() -> None:
+    srv, raw, response = rfc_response()
     verified = client.VerifiableResponse.from_packet(raw=response, request=raw)
     assert verified.version == 1
     assert verified.verify(server.public_key_bytes(srv.long_term_key))
@@ -79,10 +70,10 @@ def test_rfc_signatures_roundtrip(*, batched: bool) -> None:
 
 @pytest.mark.parametrize("signature", ["response", "delegation"])
 def test_rfc_rejects_draft_signature_context(signature: str) -> None:
-    srv, raw, response = rfc_response(batched=True)
+    srv, raw, response = rfc_response()
     packet = Packet.from_bytes(response)
     if signature == "response":
-        get_by_tag(packet.message.tags, tags.SIG).value = srv.delegated_key.sign(
+        get_by_tag(packet.message.tags, tags.SIG).value = srv.certificates.delegated_key.sign(
             b"RoughTime v1 response signature\x00"
             + get_by_tag(packet.message.tags, tags.SREP).value
         )

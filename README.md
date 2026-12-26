@@ -170,7 +170,7 @@ You can also programmatically run your own Roughtime server. `Server.create()` m
 import roughly.server
 
 server = roughly.server.Server.create() # generates a fresh keypair
-await roughly.server.serve(server)
+await server.serve()
 ```
 
 The reason to use the library directly instead of the CLI is that both `roughly.server.Server` and `roughly.server.UDPHandler` are designed to be extended. A sample use case is a deliberately malfeasant server:
@@ -185,7 +185,7 @@ class ScaryServer(roughly.server.Server):
         # return a wrong-ish time
         return int(time.time()) + random.randint(-3600, 3600)
 
-await roughly.server.serve(ScaryServer.create())
+await ScaryServer.create().serve()
 ```
 
 ## Ecosystem

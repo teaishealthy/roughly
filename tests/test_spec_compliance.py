@@ -38,10 +38,20 @@ def make_request(
     return client.build_request(versions=versions, nonce=nonce, public_key=public_key).dump()
 
 
+async def _noop(result: bytes | server.DropAction) -> None:
+    del result
+
+
+def wire_udp(data: bytes) -> server.WireRequest:
+    return server.WireRequest(data=data, protocol="udp", complete=_noop)
+
+
 def roundtrip(srv: server.Server, raw: bytes) -> bytes:
-    responses = server.handle_batch(srv, (raw,))
+    responses = srv.handle_batch((wire_udp(raw),))
     assert len(responses) == 1
-    assert responses[0] is not None, "Server unexpectedly dropped a valid request"
+    assert isinstance(responses[0], bytes), (
+        f"Server unexpectedly dropped a valid request: {responses[0]}"
+    )
     return responses[0]
 
 
@@ -49,7 +59,7 @@ def resign_srep(message: Message, srv: server.Server, profile: ProtocolProfile) 
     """Re-sign the SREP after modification."""
     srep = get_by_tag(message.tags, tags.SREP)
     sig = get_by_tag(message.tags, tags.SIG)
-    sig.value = srv.delegated_key.sign(profile.response_context + srep.value)
+    sig.value = srv.certificates.delegated_key.sign(profile.response_context + srep.value)
 
 
 def assert_verification_error(
@@ -151,8 +161,8 @@ def test_server_request_size_threshold(size: int, *, accepted: bool) -> None:
     padding.value = bytes(len(padding.value) + size - len(raw))
     resized = packet.dump()
     assert len(resized) == size
-    (response,) = server.handle_batch(srv, (resized,))
-    assert (response is not None) is accepted
+    (response,) = srv.handle_batch((wire_udp(resized),))
+    assert isinstance(response, bytes) is accepted
 
 
 @pytest.mark.parametrize(
@@ -171,7 +181,7 @@ def test_server_drops_request_missing_tag(version: int, tag_id: int) -> None:
     packet.message.tags = [tag for tag in packet.message.tags if tag.tag not in {tag_id, tags.ZZZZ}]
     packet.message.prepare()
 
-    assert server.handle_batch(srv, (packet.dump(),)) == [None]
+    assert srv.handle_batch((wire_udp(packet.dump()),)) == [server.DropAction.IGNORE]
 
 
 def test_server_drops_request_with_nonzero_type() -> None:
@@ -179,14 +189,14 @@ def test_server_drops_request_with_nonzero_type() -> None:
     srv = server.Server.create()
     packet = Packet.from_bytes(make_request())
     get_by_tag(packet.message.tags, tags.TYPE).value = struct.pack("<I", 99)
-    assert server.handle_batch(srv, (packet.dump(),)) == [None]
+    assert srv.handle_batch((wire_udp(packet.dump()),)) == [server.DropAction.IGNORE]
 
 
 def test_server_drops_request_with_unknown_srv() -> None:
     """§5.2 L573: if SRV present and key unknown -> MUST ignore."""
     srv = server.Server.create()
     raw = make_request(public_key=os.urandom(32))
-    assert server.handle_batch(srv, (raw,)) == [None]
+    assert srv.handle_batch((wire_udp(raw),)) == [server.DropAction.IGNORE]
 
 
 def test_server_drops_request_with_no_version_overlap() -> None:
@@ -197,7 +207,7 @@ def test_server_drops_request_with_no_version_overlap() -> None:
     srv = server.Server.create()
     bogus_version = DRAFT_VERSION_ZERO | 0xABCD
     raw = make_request(versions=(bogus_version,))
-    assert server.handle_batch(srv, (raw,)) == [None]
+    assert srv.handle_batch((wire_udp(raw),)) == [server.DropAction.IGNORE]
 
 
 def test_server_ignores_unknown_tags_in_request() -> None:
@@ -247,7 +257,7 @@ def test_server_drops_request_with_invalid_ver_list(versions: tuple[int, ...]) -
     srv = server.Server.create()
     message = Packet.from_bytes(make_request(versions=(RFC_VERSION,))).message
     get_by_tag(message.tags, tags.VER).value = struct.pack(f"<{len(versions)}I", *versions)
-    assert server.handle_batch(srv, (remake_packet(message),)) == [None]
+    assert srv.handle_batch((wire_udp(remake_packet(message)),)) == [server.DropAction.CLOSE]
 
 
 @pytest.mark.parametrize(("version", "extra_count"), [(RFC_VERSION, 31), (DRAFT_12, 32)])
@@ -264,7 +274,7 @@ def test_server_drops_request_with_wrong_nonce_size_for_draft_15() -> None:
     """§5.1.2 requires a 32-byte nonce."""
     srv = server.Server.create()
     raw = make_request(nonce=os.urandom(16))
-    assert server.handle_batch(srv, (raw,)) == [None]
+    assert srv.handle_batch((wire_udp(raw),)) == [server.DropAction.CLOSE]
 
 
 # §5.2 Responses
@@ -348,11 +358,11 @@ def test_verify_rejects_tampered_merkle_path() -> None:
     srv = server.Server.create()
     # Use a batch >1 so PATH is non-empty.
     raws = [make_request(nonce=os.urandom(32)) for _ in range(2)]
-    responses = server.handle_batch(srv, raws)
-    assert all(r is not None for r in responses)
+    responses = srv.handle_batch([wire_udp(r) for r in raws])
+    assert all(isinstance(r, bytes) for r in responses)
 
     raw, response = raws[0], responses[0]
-    assert response is not None
+    assert isinstance(response, bytes)
     packet = Packet.from_bytes(response)
     path_tag = get_by_tag(packet.message.tags, tags.PATH)
     # Flip a byte in the sibling hash.
@@ -497,8 +507,9 @@ def test_from_packet_rejects_unframed_response() -> None:
 def test_merkle_internal_node_format() -> None:
     """§5.3.1: internal node = H(0x01 || left || right)."""
     raws = [make_request(nonce=os.urandom(32)) for _ in range(2)]
-    reqs = [server.Request.from_bytes(r) for r in raws]
-    root, levels = server.build_merkle_tree(PROFILE_15, reqs)
+    reqs = [server.Request.from_bytes(wire_udp(r)) for r in raws]
+    assert all(r is not None for r in reqs)
+    root, levels = server.build_merkle_tree(PROFILE_15, [r for r in reqs if r is not None])
 
     left = partial_sha512(b"\x00" + raws[0])
     right = partial_sha512(b"\x00" + raws[1])
@@ -516,8 +527,8 @@ def test_verify_rejects_index_bits_beyond_path(batch_size: int, version: int) ->
         make_request(versions=(version,), nonce=os.urandom(profile.nonce_size))
         for _ in range(batch_size)
     ]
-    response = server.handle_batch(srv, requests)[-1]
-    assert response is not None
+    response = srv.handle_batch([wire_udp(r) for r in requests])[-1]
+    assert isinstance(response, bytes)
     resp = client.VerifiableResponse.from_packet(raw=response, request=requests[-1])
     public_key = server.public_key_bytes(srv.long_term_key)
     assert resp.verify(public_key)

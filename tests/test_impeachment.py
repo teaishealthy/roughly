@@ -10,8 +10,8 @@ from unittest.mock import patch
 import pytest
 from click.testing import CliRunner
 
-from roughly import cli, client, ecosystem, impeachment, server
-from roughly.models import Packet, SignedResponse
+from roughly import cli, client, ecosystem, impeachment, server, tags
+from roughly.models import Packet, Response, SignedResponse
 from roughly.shared import (
     DRAFT_VERSION_ZERO,
     MICROSECONDS_PER_SECOND,
@@ -75,8 +75,13 @@ def _report(
         nonce = partial_sha512(previous + rand) if previous is not None else rand
         request = client.build_request((RFC_VERSION,), key, nonce).dump()
         with patch.object(server.Server, "get_time", return_value=start + offset):
-            (raw,) = server.handle_batch(signer, [request])
-        assert raw is not None
+            async def noop(result: bytes | server.DropAction) -> None:
+                del result
+
+            (raw,) = signer.handle_batch(
+                [server.WireRequest(data=request, protocol="udp", complete=noop)]
+            )
+        assert isinstance(raw, bytes)
         response = client.VerifiableResponse.from_packet(raw=raw, request=request)
         results.append((ecosystem.Server(name, RFC_VERSION, "ed25519", key, []), response, rand))
         previous = raw
@@ -293,14 +298,23 @@ def test_exact_draft_7_signed_bounds() -> None:
         version=version,
         versions=(version,),
     )
+    delegated_key = signer.certificates.delegated_key
     cert = server.create_certificate(
         signer.long_term_key,
-        signer.delegated_key,
+        delegated_key,
         mjd_day << 40,
         (mjd_day + 1) << 40,
         profile.delegation_context,
     )
-    message = server.make_response(signer, nonce, profile, [], 0, signed, cert)
+    message = Response(
+        signature=delegated_key.sign(profile.response_context + signed.to_bytes()),
+        nonce=nonce,
+        type=tags.TYPE_RESPONSE,
+        path=[],
+        signed_response=signed,
+        certificate=cert,
+        index=0,
+    ).to_message(profile=profile)
     raw = Packet(message).dump(profile=profile)
     response = client.VerifiableResponse.from_packet(raw=raw, request=request)
     assert response.verify(key)

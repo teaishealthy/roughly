@@ -41,15 +41,19 @@ def background_server(port: int, private_key: bytes = ROUGHLY_PRIVATE_KEY) -> It
 
     async def main() -> None:
         server = roughly.server.Server.create(private_key=private_key)
-        transport = await roughly.server._start_server(  # pyright: ignore[reportPrivateUsage]
+        transport = await roughly.server._start_udp_server(
             lambda: roughly.server.UDPHandler(server),
             host="127.0.0.1",
             port=port,
         )
+        batch_task = asyncio.create_task(server._batch_processor(window_ms=server.window_ms))
         ready.set()
         try:
             await stop.wait()
         finally:
+            batch_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await batch_task
             transport.close()
 
     def run() -> None:

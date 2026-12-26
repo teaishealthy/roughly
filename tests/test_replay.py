@@ -90,20 +90,29 @@ def test_replay_client(packet: PacketEntry) -> None:
 
 @pytest.mark.parametrize("packet", PACKETS[SERVER], ids=lambda p: f"server-{p['other']}")
 def test_replay_server(packet: PacketEntry) -> None:
-    server = roughly.server.Server.create(private_key=PRIVATE_KEY)
+    async def noop(result: bytes | roughly.server.DropAction) -> None:
+        del result
 
-    req = roughly.server.Request.from_bytes(packet["request"])
-    version = roughly.server.select_version(req.versions, frozenset(roughly.server.CLIENT_VERSIONS_SUPPORTED))
+    server = roughly.server.Server.create(private_key=PRIVATE_KEY)
+    wire = roughly.server.WireRequest(data=packet["request"], protocol="udp", complete=noop)
+
+    req = roughly.server.Request.from_bytes(wire)
+    assert req is not None, "Captured request missing mandatory tag"
+    version = roughly.server.select_version(
+        req.versions, frozenset(roughly.server.CLIENT_VERSIONS_SUPPORTED)
+    )
     assert version is not None, "No compatible version found"
     try:
-        req.validate(roughly.server.ProtocolProfile.from_version(version))
+        valid = req.validate(roughly.server.ProtocolProfile.from_version(version))
     except roughly.errors.PacketError as e:
         pytest.skip(f"Captured request from {packet['other']} is non-spec-compliant: {e}")
+    if not valid:
+        pytest.skip(f"Captured request from {packet['other']} would be ignored")
 
-    responses = roughly.server.handle_batch(server, (req.raw,))
+    responses = server.handle_batch((wire,))
 
     assert len(responses) == 1, "Expected exactly one response"
-    assert responses[0] is not None, "Response is None"
+    assert isinstance(responses[0], bytes), f"Response dropped: {responses[0]}"
 
     # the server supports draft-10 to draft-15 (+ Google Roughtime)
     # and the client supports draft-7 to draft-15

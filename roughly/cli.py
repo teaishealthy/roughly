@@ -467,6 +467,13 @@ def impeach(
     envvar="ROUGHLY_GREASE_PROBABILITY",
     show_envvar=True,
 )
+@click.option(
+    "--no-tcp",
+    is_flag=True,
+    help="Disable TCP listener (UDP only)",
+    envvar="ROUGHLY_NO_TCP",
+    show_envvar=True,
+)
 def serve(
     host: str,
     port: int,
@@ -475,6 +482,7 @@ def serve(
     validity_seconds: int | None,
     no_grease: bool,
     grease_probability: float | None,
+    no_tcp: bool,
 ) -> None:
     """Run a Roughtime server."""
     key_bytes = base64.b64decode(private_key) if private_key else None
@@ -493,7 +501,7 @@ def serve(
     click.echo(f"Starting Roughtime server on {host}:{port}")
 
     try:
-        asyncio.run(roughly.server.serve(config, host, port))
+        asyncio.run(config.serve(host, port, tcp=not no_tcp))
     except KeyboardInterrupt:
         click.echo("\nServer stopped.")
 

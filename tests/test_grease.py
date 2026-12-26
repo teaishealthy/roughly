@@ -20,23 +20,25 @@ def _make_server(**kwargs: object) -> server.Server:
     return server.Server.create(private_key=PRIVATE_KEY, **kwargs)  # pyright: ignore[reportArgumentType]
 
 
+async def _noop(result: bytes | server.DropAction) -> None:
+    del result
+
+
+def _wire_udp(data: bytes) -> server.WireRequest:
+    return server.WireRequest(data=data, protocol="udp", complete=_noop)
+
+
 def _make_response_message(srv: server.Server, profile: ProtocolProfile = PROFILE_14) -> Message:
-    raw = server.build_response(
-        srv,
-        nonce=b"\x00" * 32,
-        profile=profile,
-        midpoint=srv.get_time(),
-        root=b"\x00" * 32,
-        path=[],
-        index=0,
-    )
+    request = client.build_request((profile.version,), nonce=b"\x00" * profile.nonce_size)
+    (raw,) = srv.handle_batch([_wire_udp(request.dump(profile=profile))])
+    assert isinstance(raw, bytes)
     return Packet.from_bytes(raw).message
 
 
 def _verify_srep_signature(srv: server.Server, profile: ProtocolProfile, message: Message) -> None:
     srep = get_by_tag(message.tags, tags.SREP)
     sig = get_by_tag(message.tags, tags.SIG)
-    srv.delegated_key.public_key().verify(sig.value, profile.response_context + srep.value)
+    srv.certificates.delegated_key.public_key().verify(sig.value, profile.response_context + srep.value)
 
 
 def test_grease_add_undefined_tag_adds_one_tag() -> None:
@@ -175,9 +177,9 @@ def test_handle_batch_uses_greased_message() -> None:
         # Defeat the response-size ceiling that drops oversized responses.
         patch.object(server, "PACKET_SIZE", 1),
     ):
-        response, *_ = server.handle_batch(srv, (req_packet.dump(),))
+        (response,) = srv.handle_batch((_wire_udp(req_packet.dump()),))
 
-    assert response is not None
+    assert isinstance(response, bytes)
     out = Packet.from_bytes(response)
     assert sentinel_tag in {t.tag for t in out.message.tags}
 
@@ -193,9 +195,9 @@ def test_grease_disabled_by_default_in_handle_batch() -> None:
         raise AssertionError("grease_message should not be called when grease=False")
 
     with patch.object(server, "grease_message", explode):
-        response, *_ = server.handle_batch(srv, (req_packet.dump(),))
+        (response,) = srv.handle_batch((_wire_udp(req_packet.dump()),))
 
-    assert response is not None
+    assert isinstance(response, bytes)
 
 
 @pytest.mark.parametrize("time_first", [True, False])

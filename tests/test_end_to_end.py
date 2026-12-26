@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextlib
 import hashlib
@@ -21,9 +22,10 @@ if TYPE_CHECKING:
 @contextlib.asynccontextmanager
 async def run_server() -> AsyncIterator[ecosystem.Server]:
     config = server.Server.create()
-    transport = await server._start_server(
+    transport = await server._start_udp_server(
         lambda: server.UDPHandler(config), host="127.0.0.1", port=0
     )
+    batch_task = asyncio.create_task(config._batch_processor(window_ms=config.window_ms))
     host, port = transport.get_extra_info("sockname")
     try:
         yield ecosystem.Server(
@@ -34,6 +36,9 @@ async def run_server() -> AsyncIterator[ecosystem.Server]:
             addresses=[ecosystem.Address("udp", f"{host}:{port}")],
         )
     finally:
+        batch_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await batch_task
         transport.close()
 
 
