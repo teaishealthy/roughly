@@ -6,46 +6,20 @@ import asyncio
 import contextlib
 import os
 import struct
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from click.testing import CliRunner
 
 from roughly import cli, client, server, tags, transports
-from roughly.models import Message, Packet, Tag
-from roughly.shared import RFC_VERSION, ROUGHTIM
+from roughly.errors import PacketError
+from roughly.models import Packet
+from roughly.shared import PACKET_SIZE, ROUGHTIM
+from tests.helpers import run_tcp_server
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterator
-
-
-def make_small_tcp_request(
-    *,
-    versions: tuple[int, ...] = (RFC_VERSION,),
-    public_key: bytes | None = None,
-    nonce: bytes | None = None,
-) -> bytes:
-    """Build a framed Roughtime request without UDP's 1024-byte ZZZZ padding."""
-    tag_list = [
-        Tag(tag=tags.VER, value=b"".join(struct.pack("<I", v) for v in versions)),
-        Tag(tag=tags.NONC, value=nonce if nonce is not None else os.urandom(32)),
-        Tag(tag=tags.TYPE, value=struct.pack("<I", tags.TYPE_REQUEST)),
-    ]
-    if public_key is not None:
-        tag_list.append(Tag(tag=tags.SRV, value=server.srv_hash(server.load_key(public_key))))
-    message = Message(tags=tag_list)
-    message.tags.sort(key=lambda t: t.tag)
-    return Packet(message=message).dump()
-
-
-def make_request(
-    *,
-    versions: tuple[int, ...] = (RFC_VERSION,),
-    public_key: bytes | None = None,
-    nonce: bytes | None = None,
-) -> bytes:
-    return client.build_request(versions=versions, public_key=public_key, nonce=nonce).dump()
+    from collections.abc import Callable, Iterator
 
 
 async def read_packet(reader: asyncio.StreamReader, *, timeout: float = 2.0) -> bytes:
@@ -63,39 +37,6 @@ async def assert_eof(reader: asyncio.StreamReader, *, timeout: float = 2.0) -> N
     assert data == b"", f"Expected connection close (EOF), got {data!r}"
 
 
-@contextlib.asynccontextmanager
-async def run_tcp_server(
-    srv: server.Server,
-    *,
-    window_ms: float = 5.0,
-    max_msg_len: int = transports.TCP_MAX_MSG_LEN,
-    read_timeout: float = transports.TCP_READ_TIMEOUT,
-    connection_timeout: float = transports.TCP_CONNECTION_TIMEOUT,
-    max_in_flight: int = transports.TCP_MAX_IN_FLIGHT,
-    max_connections: int = transports.TCP_MAX_CONNECTIONS,
-) -> AsyncIterator[tuple[str, int]]:
-    tcp_server = await server._start_tcp_server(
-        srv.queue,
-        "127.0.0.1",
-        0,
-        max_msg_len=max_msg_len,
-        read_timeout=read_timeout,
-        connection_timeout=connection_timeout,
-        max_in_flight=max_in_flight,
-        max_connections=max_connections,
-    )
-    batch_task = asyncio.create_task(srv._batch_processor(window_ms=window_ms))
-    host, port = tcp_server.sockets[0].getsockname()[:2]
-    try:
-        yield host, port
-    finally:
-        tcp_server.close()
-        batch_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await batch_task
-        await tcp_server.wait_closed()
-
-
 async def _close_writer(writer: asyncio.StreamWriter) -> None:
     writer.close()
     with contextlib.suppress(OSError):
@@ -106,7 +47,7 @@ async def _close_writer(writer: asyncio.StreamWriter) -> None:
 async def test_tcp_roundtrip_and_small_request() -> None:
     srv = server.Server.create()
     pubkey = server.public_key_bytes(srv.long_term_key)
-    request = make_small_tcp_request()
+    request = client.build_request(pad=False).dump()
     assert len(request) < 1024
 
     async with run_tcp_server(srv) as (host, port):
@@ -127,7 +68,7 @@ async def test_tcp_roundtrip_and_small_request() -> None:
 async def test_tcp_pipelined_requests_and_clean_eof_drain() -> None:
     srv = server.Server.create()
     pubkey = server.public_key_bytes(srv.long_term_key)
-    requests = [make_small_tcp_request() for _ in range(4)]
+    requests = [client.build_request(pad=False).dump() for _ in range(4)]
 
     async with run_tcp_server(srv, window_ms=20.0) as (host, port):
         reader, writer = await asyncio.open_connection(host, port)
@@ -155,8 +96,8 @@ async def test_tcp_pipelined_requests_and_clean_eof_drain() -> None:
 async def test_mixed_udp_and_tcp_share_merkle_batch() -> None:
     srv = server.Server.create()
     pubkey = server.public_key_bytes(srv.long_term_key)
-    udp_req = make_request()
-    tcp_req = make_small_tcp_request()
+    udp_req = client.build_request().dump()
+    tcp_req = client.build_request(pad=False).dump()
 
     udp_transport = await server._start_udp_server(
         lambda: server.UDPHandler(srv), host="127.0.0.1", port=0
@@ -200,9 +141,9 @@ async def test_mixed_udp_and_tcp_share_merkle_batch() -> None:
 
 
 def _ignored_tcp_requests() -> list[tuple[str, bytes]]:
-    unknown_srv = make_request(public_key=os.urandom(32))
+    unknown_srv = client.build_request(public_key=os.urandom(32)).dump()
 
-    missing_nonc = Packet.from_bytes(make_small_tcp_request())
+    missing_nonc = client.build_request(pad=False)
     missing_nonc.message.tags = [t for t in missing_nonc.message.tags if t.tag != tags.NONC]
 
     return [
@@ -217,7 +158,7 @@ async def test_tcp_ignore_keeps_connection_open(name: str, ignored: bytes) -> No
     del name
     srv = server.Server.create()
     pubkey = server.public_key_bytes(srv.long_term_key)
-    valid = make_small_tcp_request()
+    valid = client.build_request(pad=False).dump()
 
     async with run_tcp_server(srv) as (host, port):
         reader, writer = await asyncio.open_connection(host, port)
@@ -239,7 +180,7 @@ def _closed_tcp_payloads() -> list[tuple[str, bytes]]:
     oversized = struct.pack("<QI", ROUGHTIM, transports.TCP_MAX_MSG_LEN + 1)
     truncated = struct.pack("<QI", ROUGHTIM, 64) + b"\x00" * 10
     bad_format = struct.pack("<QI", ROUGHTIM, 4) + struct.pack("<I", 0)
-    wrong_nonce = make_small_tcp_request(nonce=os.urandom(16))
+    wrong_nonce = client.build_request(nonce=os.urandom(16), pad=False).dump()
 
     return [
         ("bad-magic", bad_magic),
@@ -287,7 +228,7 @@ async def test_tcp_connection_timeout_closes_connection() -> None:
     async with run_tcp_server(srv, read_timeout=0.5, connection_timeout=0.12) as (host, port):
         reader, writer = await asyncio.open_connection(host, port)
         try:
-            req = make_small_tcp_request()
+            req = client.build_request(pad=False).dump()
             writer.write(req)
             await writer.drain()
             resp = await read_packet(reader)
@@ -310,7 +251,7 @@ async def test_tcp_max_in_flight_overflow_closes_connection() -> None:
         reader, writer = await asyncio.open_connection(host, port)
         try:
             for _ in range(max_in_flight + 1):
-                writer.write(make_small_tcp_request())
+                writer.write(client.build_request(pad=False).dump())
             await writer.drain()
             await assert_eof(reader, timeout=1.0)
         finally:
@@ -328,7 +269,7 @@ async def test_tcp_max_connections_rejects_excess() -> None:
         second_reader, second_writer = await asyncio.open_connection(host, port)
         try:
             await assert_eof(second_reader, timeout=1.0)
-            req = make_small_tcp_request()
+            req = client.build_request(pad=False).dump()
             first_writer.write(req)
             await first_writer.drain()
             raw = await read_packet(first_reader)
@@ -347,7 +288,7 @@ async def test_tcp_batch_exception_closes_connection_cleanly() -> None:
         reader, writer = await asyncio.open_connection(host, port)
         try:
             with patch.object(srv, "handle_batch", side_effect=RuntimeError("boom")):
-                writer.write(make_small_tcp_request())
+                writer.write(client.build_request(pad=False).dump())
                 await writer.drain()
                 await assert_eof(reader, timeout=1.0)
         finally:
@@ -361,13 +302,13 @@ async def test_tcp_client_disconnect_while_queued_does_not_break_batcher() -> No
 
     async with run_tcp_server(srv, window_ms=30.0) as (host, port):
         _, writer1 = await asyncio.open_connection(host, port)
-        writer1.write(make_small_tcp_request())
+        writer1.write(client.build_request(pad=False).dump())
         await writer1.drain()
         await _close_writer(writer1)
 
         reader2, writer2 = await asyncio.open_connection(host, port)
         try:
-            req2 = make_small_tcp_request()
+            req2 = client.build_request(pad=False).dump()
             writer2.write(req2)
             await writer2.drain()
             raw2 = await read_packet(reader2)
@@ -434,15 +375,11 @@ async def test_server_serve_multiple_ports() -> None:
             resp = await client.send_request("127.0.0.1", bound_ports[0], pubkey)
             assert resp.signed_response.radius > 0
 
-            reader, writer = await asyncio.open_connection("127.0.0.1", bound_ports[1])
-            try:
-                req = make_small_tcp_request()
-                writer.write(req)
-                await writer.drain()
-                raw = await read_packet(reader)
-            finally:
-                await _close_writer(writer)
-            assert client.VerifiableResponse.from_packet(raw=raw, request=req).verify(pubkey)
+            tcp_resp = await client.send_request(
+                "127.0.0.1", bound_ports[1], pubkey, protocol="tcp"
+            )
+            assert tcp_resp.signed_response.radius > 0
+            assert len(tcp_resp.request) < PACKET_SIZE
         finally:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -499,3 +436,69 @@ def test_cli_serve_options(
     assert result.exit_code == 0, result.output
     assert expected_output in result.output
     serve_mock.assert_awaited_once_with("0.0.0.0", expected_ports, tcp=expected_tcp)  # noqa: S104
+
+
+def test_build_request_padding() -> None:
+    padded = client.build_request()
+    unpadded = client.build_request(pad=False)
+
+    assert len(padded.dump()) == PACKET_SIZE
+    assert any(t.tag == tags.ZZZZ for t in padded.message.tags)
+    assert len(unpadded.dump()) < PACKET_SIZE
+    assert all(t.tag != tags.ZZZZ for t in unpadded.message.tags)
+    unpadded_tags = [t.tag for t in unpadded.message.tags]
+    assert unpadded_tags == sorted(unpadded_tags)
+
+
+@pytest.mark.asyncio
+async def test_client_send_request_tcp() -> None:
+    srv = server.Server.create()
+    pubkey = server.public_key_bytes(srv.long_term_key)
+
+    async with run_tcp_server(srv) as (host, port):
+        response = await client.send_request(host, port, pubkey, protocol="tcp")
+
+    assert len(response.request) < PACKET_SIZE
+    assert len(response.raw) > len(response.request)
+    assert response.signed_response.radius > 0
+
+
+@pytest.mark.asyncio
+async def test_client_send_request_rejects_invalid_protocol() -> None:
+    with pytest.raises(ValueError, match="Unsupported transport protocol"):
+        await client.send_request("127.0.0.1", 5319, os.urandom(32), protocol=cast(Any, "sctp"))
+    with pytest.raises(ValueError, match="Unsupported transport protocol"):
+        await transports.send_packet("127.0.0.1", 5319, b"", protocol=cast(Any, "sctp"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "reply"),
+    [
+        ("empty-eof", b""),
+        ("truncated-header", b"ROUG"),
+        ("bad-magic", struct.pack("<QI", 0xDEADBEEF, 0)),
+        ("oversized", struct.pack("<QI", ROUGHTIM, transports.TCP_MAX_MSG_LEN + 1)),
+        ("truncated-body", struct.pack("<QI", ROUGHTIM, 64) + b"\x00" * 10),
+    ],
+    ids=lambda x: x,
+)
+async def test_client_tcp_rejects_malformed_stream(name: str, reply: bytes) -> None:
+    del name
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        with contextlib.suppress(OSError):
+            await reader.read(4096)
+            if reply:
+                writer.write(reply)
+                await writer.drain()
+        await _close_writer(writer)
+
+    fake_server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    host, port = fake_server.sockets[0].getsockname()[:2]
+    try:
+        with pytest.raises(PacketError):
+            await client.send_request(host, port, os.urandom(32), protocol="tcp")
+    finally:
+        fake_server.close()
+        await fake_server.wait_closed()

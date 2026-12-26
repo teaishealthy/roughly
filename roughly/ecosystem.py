@@ -23,6 +23,8 @@ if TYPE_CHECKING:
     from collections.abc import Collection, Iterable, Mapping, Sequence
     from pathlib import Path
 
+    from roughly.transports import Protocol
+
 # Because Cloudflare's ecosystem file uses version strings instead of integers
 VERSION_LOOKUP: dict[str, int] = {
     "IETF-Roughtime": DRAFT_VERSION_ZERO | 7,
@@ -52,9 +54,17 @@ class MalfeasanceReport(TypedDict):
     responses: list[MalfeasanceResponse]
 
 
+def _parse_protocol(value: object, *, server_name: str) -> Protocol:
+    if value == "udp":
+        return "udp"
+    if value == "tcp":
+        return "tcp"
+    raise ValueError(f"Unsupported address protocol {value!r} for {server_name!r}")
+
+
 @dataclass
 class Address:
-    protocol: Literal["udp"]
+    protocol: Protocol
     address: str
 
 
@@ -78,7 +88,7 @@ class Server:
             public_key=base64.b64decode(data["publicKey"]),
             addresses=[
                 Address(
-                    protocol=addr["protocol"],
+                    protocol=_parse_protocol(addr["protocol"], server_name=data["name"]),
                     address=addr["address"],
                 )
                 for addr in data["addresses"]
@@ -154,15 +164,17 @@ def resolve_groups(servers: Iterable[Server], *, by_operator: bool = True) -> di
 async def _query_server(
     server: Server, *, timeout: float, nonce: bytes | None = None
 ) -> tuple[Server, VerifiableResponse | None]:
+    ordered_addresses = [
+        *(addr for addr in server.addresses if addr.protocol == "udp"),
+        *(addr for addr in server.addresses if addr.protocol == "tcp"),
+    ]
     logger.debug(
         "Querying server %s at addresses: %s",
         server.name,
-        ", ".join(addr.address for addr in server.addresses),
+        ", ".join(f"{addr.protocol}://{addr.address}" for addr in ordered_addresses),
     )
 
-    for addr in server.addresses:
-        if addr.protocol != "udp":
-            continue
+    for addr in ordered_addresses:
         try:
             host, port_str = addr.address.rsplit(":", 1)
             async with asyncio.timeout(timeout):
@@ -172,6 +184,7 @@ async def _query_server(
                     server.public_key,
                     nonce=nonce,
                     versions=(server.version,),
+                    protocol=addr.protocol,
                 )
                 return server, response
         except (OSError, RoughtimeError, ValueError, OverflowError):

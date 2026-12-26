@@ -14,7 +14,7 @@ import pytest_asyncio
 from roughly import client, ecosystem, server
 from roughly.errors import RoughtimeError
 from roughly.shared import RFC_VERSION
-from tests.helpers import run_udp_server
+from tests.helpers import run_tcp_server, run_udp_server
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator
@@ -172,3 +172,61 @@ async def test_signed_causal_order(
     assert ecosystem.responses_consistent(iter(responses)) is not detected
     report = ecosystem.malfeasance_report(responses)
     assert ecosystem.confirm_malfeasance(report) is detected
+
+
+@pytest.mark.asyncio
+async def test_ecosystem_prefers_udp_and_falls_back_to_tcp() -> None:
+    srv = server.Server.create()
+    pubkey = server.public_key_bytes(srv.long_term_key)
+
+    async with (
+        run_udp_server(srv) as (udp_host, udp_port),
+        run_tcp_server(srv) as (tcp_host, tcp_port),
+    ):
+        # Even when TCP is listed first, UDP is attempted first.
+        target = ecosystem.Server(
+            name="dual-stack",
+            version=RFC_VERSION,
+            public_key_type="ed25519",
+            public_key=pubkey,
+            addresses=[
+                ecosystem.Address("tcp", f"{tcp_host}:{tcp_port}"),
+                ecosystem.Address("udp", f"{udp_host}:{udp_port}"),
+            ],
+        )
+        with patch.object(ecosystem, "send_request", wraps=client.send_request) as send:
+            _, response = await ecosystem._query_server(target, timeout=1.0)
+        assert response is not None
+        send.assert_awaited_once()
+        assert send.await_args is not None
+        assert send.await_args.kwargs["protocol"] == "udp"
+
+        # When UDP fails, it falls back to TCP.
+        target.addresses = [
+            ecosystem.Address("tcp", f"{tcp_host}:{tcp_port}"),
+            ecosystem.Address("udp", "invalid"),
+        ]
+        with patch.object(ecosystem, "send_request", wraps=client.send_request) as send:
+            _, response = await ecosystem._query_server(target, timeout=1.0)
+        assert response is not None
+        send.assert_awaited_once()
+        assert send.await_args is not None
+        assert send.await_args.kwargs["protocol"] == "tcp"
+
+
+def test_ecosystem_from_dict_validates_address_protocol() -> None:
+    def make_entry(protocol: object) -> dict[str, Any]:
+        return {
+            "name": "example",
+            "version": 1,
+            "publicKeyType": "ed25519",
+            "publicKey": base64.b64encode(b"\x00" * 32).decode("ascii"),
+            "addresses": [{"protocol": protocol, "address": "127.0.0.1:5319"}],
+        }
+
+    assert ecosystem.Server.from_dict(make_entry("udp")).addresses[0].protocol == "udp"
+    assert ecosystem.Server.from_dict(make_entry("tcp")).addresses[0].protocol == "tcp"
+
+    for bad_protocol in ("UDP", "TCP", "http", "", 123):
+        with pytest.raises(ValueError, match="Unsupported address protocol"):
+            ecosystem.Server.from_dict(make_entry(bad_protocol))

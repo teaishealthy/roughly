@@ -7,12 +7,15 @@ import logging
 import struct
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
+from roughly.errors import PacketError, RoughtimeError
 from roughly.models import Packet
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from roughly.server import Server
+
+type Protocol = Literal["udp", "tcp"]
 
 logger = logging.getLogger(__name__)
 
@@ -32,8 +35,115 @@ class DropAction(enum.Enum):
 
 class WireRequest(NamedTuple):
     data: bytes
-    protocol: Literal["udp", "tcp"]
+    protocol: Protocol
     complete: Callable[[bytes | DropAction], Awaitable[None]]
+
+
+class QueueDatagramProtocol(asyncio.DatagramProtocol):
+    def __init__(self) -> None:
+        self.transport: asyncio.DatagramTransport | None = None
+        self.queue: asyncio.Queue[tuple[bytes, tuple[str, int]] | Exception] = asyncio.Queue()
+
+    def connection_made(self, transport: asyncio.DatagramTransport) -> None:
+        self.transport = transport
+
+    def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+        self.queue.put_nowait((data, addr))
+
+    def error_received(self, exc: Exception) -> None:
+        self.queue.put_nowait(exc)
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        if exc:
+            self.queue.put_nowait(exc)
+        self.queue.put_nowait(RoughtimeError("Connection closed unexpectedly"))
+
+    async def recv(self) -> bytes:
+        item = await self.queue.get()
+        if isinstance(item, Exception):
+            raise item
+        return item[0]
+
+
+async def open_udp_socket(host: str, port: int):  # noqa: ANN201
+    loop = asyncio.get_running_loop()
+    transport, protocol = await loop.create_datagram_endpoint(
+        QueueDatagramProtocol,
+        remote_addr=(host, port),
+    )
+    return transport, protocol
+
+
+async def _send_udp(host: str, port: int, payload: bytes) -> bytes:
+    transport, protocol = await open_udp_socket(host, port)
+    logger.debug("Opened UDP socket to %s:%d", host, port)
+    try:
+        transport.sendto(payload)
+        logger.debug("Sent UDP request to %s:%d", host, port)
+        return await protocol.recv()
+    finally:
+        transport.close()
+
+
+async def _read_tcp_packet(
+    reader: asyncio.StreamReader,
+    *,
+    max_msg_len: int = TCP_MAX_MSG_LEN,
+) -> bytes:
+    try:
+        header = await reader.readexactly(Packet.header_size)
+    except asyncio.IncompleteReadError as exc:
+        raise PacketError(
+            f"TCP connection closed while reading header ({len(exc.partial)} bytes received)"
+        ) from exc
+
+    magic, msg_len = struct.unpack("<QI", header)
+    if magic != Packet.magic:
+        raise PacketError(f"Expected magic {Packet.magic:#x}, got {magic:#x}")
+    if msg_len > max_msg_len:
+        raise PacketError(f"Declared message length {msg_len} exceeds maximum {max_msg_len}")
+
+    try:
+        body = await reader.readexactly(msg_len)
+    except asyncio.IncompleteReadError as exc:
+        raise PacketError(
+            f"TCP connection closed while reading message "
+            f"({len(exc.partial)} of {msg_len} bytes received)"
+        ) from exc
+
+    return header + body
+
+
+async def _send_tcp(
+    host: str,
+    port: int,
+    payload: bytes,
+    *,
+    max_msg_len: int = TCP_MAX_MSG_LEN,
+) -> bytes:
+    reader, writer = await asyncio.open_connection(host, port)
+    logger.debug("Opened TCP connection to %s:%d", host, port)
+    try:
+        writer.write(payload)
+        await writer.drain()
+        logger.debug("Sent TCP request to %s:%d", host, port)
+        return await _read_tcp_packet(reader, max_msg_len=max_msg_len)
+    finally:
+        await _close_stream(writer)
+
+
+async def send_packet(
+    host: str,
+    port: int,
+    payload: bytes,
+    *,
+    protocol: Protocol = "udp",
+) -> bytes:
+    if protocol == "udp":
+        return await _send_udp(host, port, payload)
+    if protocol == "tcp":
+        return await _send_tcp(host, port, payload)
+    raise ValueError(f"Unsupported transport protocol: {protocol!r}")
 
 
 class UDPHandler(asyncio.DatagramProtocol):

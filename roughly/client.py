@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-import asyncio
 import logging
 import os
 import struct
-from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, TypeVar
 
@@ -12,7 +10,7 @@ import cryptography.exceptions
 from cryptography.hazmat.primitives.asymmetric import ed25519
 
 from roughly import tags
-from roughly.errors import FormatError, PacketError, RoughtimeError, VerificationError
+from roughly.errors import FormatError, PacketError, VerificationError
 from roughly.models import (
     Message,
     Packet,
@@ -38,50 +36,33 @@ from roughly.shared import (
     unpack_uint64,
     versions_strictly_increasing,
 )
+from roughly.transports import (
+    QueueDatagramProtocol,
+    open_udp_socket,
+    send_packet,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
+
+    from roughly.transports import Protocol
+
+__all__ = (
+    "QueueDatagramProtocol",
+    "VerifiableResponse",
+    "build_request",
+    "offered_versions",
+    "open_udp_socket",
+    "resolve_response_version",
+    "send_request",
+    "very_dangerously_send_request_and_do_not_verify",
+)
 
 
 T = TypeVar("T")
 
 
 logger = logging.getLogger(__name__)
-
-
-class QueueDatagramProtocol(asyncio.DatagramProtocol):
-    def __init__(self) -> None:
-        self.transport: asyncio.DatagramTransport | None = None
-        self.queue: asyncio.Queue[tuple[bytes, tuple[str, int]] | Exception] = asyncio.Queue()
-
-    def connection_made(self, transport: asyncio.DatagramTransport) -> None:
-        self.transport = transport
-
-    def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
-        self.queue.put_nowait((data, addr))
-
-    def error_received(self, exc: Exception) -> None:
-        self.queue.put_nowait(exc)
-
-    def connection_lost(self, exc: Exception | None) -> None:
-        if exc:
-            self.queue.put_nowait(exc)
-        self.queue.put_nowait(RoughtimeError("Connection closed unexpectedly"))
-
-    async def recv(self) -> bytes:
-        item = await self.queue.get()
-        if isinstance(item, Exception):
-            raise item
-        return item[0]
-
-
-async def open_udp_socket(host: str, port: int):  # noqa: ANN201
-    loop = asyncio.get_running_loop()
-    transport, protocol = await loop.create_datagram_endpoint(
-        QueueDatagramProtocol,
-        remote_addr=(host, port),
-    )
-    return transport, protocol
 
 
 async def send_request(
@@ -91,6 +72,7 @@ async def send_request(
     *,
     versions: Iterable[int] | None = None,
     nonce: bytes | None = None,
+    protocol: Protocol = "udp",
 ) -> VerifiableResponse:
     response = await very_dangerously_send_request_and_do_not_verify(
         host,
@@ -98,6 +80,7 @@ async def send_request(
         public_key,
         versions=versions,
         nonce=nonce,
+        protocol=protocol,
     )
     response.verify(public_key)
     logger.debug("Verified response from %s:%d", host, port)
@@ -111,32 +94,31 @@ async def very_dangerously_send_request_and_do_not_verify(
     *,
     versions: Iterable[int] | None = None,
     nonce: bytes | None = None,
+    protocol: Protocol = "udp",
 ) -> VerifiableResponse:
     """As should be clear from the function name, this function sends a Roughtime request
     but does NOT verify the response in any way. This is dangerous and should only be used
     if you REALLY know what you're doing."""  # noqa: D205 D209
+    if protocol not in ("udp", "tcp"):
+        raise ValueError(f"Unsupported transport protocol: {protocol!r}")
     versions = tuple(versions) if versions is not None else None
-    payload = build_request(versions=versions, public_key=public_key, nonce=nonce).dump()
+    payload = build_request(
+        versions=versions,
+        public_key=public_key,
+        nonce=nonce,
+        pad=protocol == "udp",
+    ).dump()
     logger.debug(
-        "Sending request to %s:%d with versions=%s",
+        "Sending %s request to %s:%d with versions=%s",
+        protocol.upper(),
         host,
         port,
         format_versions(versions) if versions is not None else "default",
     )
-    transport, protocol = await open_udp_socket(host, port)
-    logger.debug("Opened UDP socket to %s:%d", host, port)
-
-    try:
-        transport.sendto(payload)
-        logger.debug("Sent request to %s:%d", host, port)
-
-        data = await protocol.recv()
-        logger.debug("Received %d bytes from %s:%d", len(data), host, port)
-        response = VerifiableResponse.from_packet(raw=data, request=payload)
-        logger.debug("Parsed (unverified) response from %s:%d", host, port)
-    finally:
-        transport.close()
-
+    data = await send_packet(host, port, payload, protocol=protocol)
+    logger.debug("Received %d bytes from %s:%d", len(data), host, port)
+    response = VerifiableResponse.from_packet(raw=data, request=payload)
+    logger.debug("Parsed (unverified) response from %s:%d", host, port)
     return response
 
 
@@ -144,8 +126,10 @@ def build_request(
     versions: Iterable[int] | None = None,
     public_key: bytes | None = None,
     nonce: bytes | None = None,
+    *,
+    pad: bool = True,
 ) -> Packet:
-    """Build a spec-compliant request padded to 1024 bytes (UDP)."""
+    """Build a spec-compliant request, optionally padded to 1024 bytes (UDP)."""
     offered = VERSIONS_SUPPORTED if versions is None else tuple(versions)
     if any(not 0 <= version <= UINT32_MAX for version in offered):
         raise FormatError("VER entries must be uint32 values")
@@ -179,7 +163,10 @@ def build_request(
         tag_list.append(Tag(tag=tags.SRV, value=partial_sha512(b"\xff" + public_key)))
 
     message = Message(tags=tag_list)
-    message.prepare()
+    if pad:
+        message.prepare()
+    else:
+        message.tags.sort(key=lambda t: t.tag)
     return Packet(message=message)
 
 

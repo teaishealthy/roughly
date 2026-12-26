@@ -19,7 +19,7 @@ import roughly.client
 import roughly.ecosystem
 import roughly.errors
 import roughly.server
-from tests.helpers import run_udp_server
+from tests.helpers import run_tcp_server, run_udp_server
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Iterator
@@ -34,15 +34,24 @@ def _find_free_udp_port() -> int:
         return sock.getsockname()[1]
 
 
+def _find_free_tcp_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
 @contextlib.contextmanager
-def background_server(port: int, private_key: bytes = ROUGHLY_PRIVATE_KEY) -> Iterator[None]:
+def background_server(
+    port: int, private_key: bytes = ROUGHLY_PRIVATE_KEY, *, tcp: bool = False
+) -> Iterator[None]:
     ready = threading.Event()
     loop = asyncio.new_event_loop()
     stop = asyncio.Event()
 
     async def main() -> None:
         server = roughly.server.Server.create(private_key=private_key)
-        async with run_udp_server(server, port=port):
+        runner = run_tcp_server if tcp else run_udp_server
+        async with runner(server, port=port):
             ready.set()
             await stop.wait()
 
@@ -90,6 +99,13 @@ def server_port() -> Generator[int, None, None]:
         yield port
 
 
+@pytest.fixture
+def tcp_server_port() -> Generator[int, None, None]:
+    port = _find_free_tcp_port()
+    with background_server(port, tcp=True):
+        yield port
+
+
 def test_query_success(runner: CliRunner, server_port: int) -> None:
     result = runner.invoke(
         roughly.cli.cli,
@@ -98,6 +114,31 @@ def test_query_success(runner: CliRunner, server_port: int) -> None:
     assert result.exit_code == 0, result.output
     assert "Current time:" in result.output
     assert "seconds" in result.output
+
+
+def test_query_tcp_success(runner: CliRunner, tcp_server_port: int) -> None:
+    result = runner.invoke(
+        roughly.cli.cli,
+        ["query", "--tcp", "127.0.0.1", str(tcp_server_port), ROUGHLY_PUBLIC_KEY_B64],
+    )
+    assert result.exit_code == 0, result.output
+    assert "Current time:" in result.output
+    assert "seconds" in result.output
+
+
+def test_query_tcp_disable_verification(runner: CliRunner, tcp_server_port: int) -> None:
+    result = runner.invoke(
+        roughly.cli.cli,
+        [
+            "query",
+            "--tcp",
+            "--very-dangerously-disable-verification",
+            "127.0.0.1",
+            str(tcp_server_port),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert "Current time:" in result.output
 
 
 def test_query_time_only(runner: CliRunner, server_port: int) -> None:

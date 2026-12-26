@@ -17,6 +17,7 @@ import roughly.ecosystem
 import roughly.errors
 import roughly.impeachment
 import roughly.server
+import roughly.transports
 from roughly.shared import DEFAULT_PORT
 
 # ruff: noqa: FBT001, FBT002
@@ -49,20 +50,31 @@ def cli(verbose: bool) -> None:
 
 
 async def _query(
-    host: str, port: int, public_key: bytes, *, timeout: float
+    host: str,
+    port: int,
+    public_key: bytes,
+    *,
+    timeout: float,
+    protocol: roughly.transports.Protocol = "udp",
 ) -> roughly.client.VerifiableResponse:
     async with asyncio.timeout(timeout):
-        return await roughly.client.send_request(host, port, public_key)
+        return await roughly.client.send_request(host, port, public_key, protocol=protocol)
 
 
 async def _very_dangerously_query(
-    host: str, port: int, public_key: bytes | None, *, timeout: float
+    host: str,
+    port: int,
+    public_key: bytes | None,
+    *,
+    timeout: float,
+    protocol: roughly.transports.Protocol = "udp",
 ) -> roughly.client.VerifiableResponse:
     async with asyncio.timeout(timeout):
         return await roughly.client.very_dangerously_send_request_and_do_not_verify(
             host,
             port,
             public_key,
+            protocol=protocol,
         )
 
 
@@ -72,6 +84,7 @@ async def _very_dangerously_query(
 @click.argument("public-key", required=False)
 @click.option("--time-only", is_flag=True, help="Print only the Unix timestamp in seconds")
 @click.option("--timeout", type=float, default=5.0, help="Request timeout in seconds")
+@click.option("--tcp", is_flag=True, help="Query the server over TCP instead of UDP")
 @click.option(
     "--very-dangerously-disable-verification",
     is_flag=True,
@@ -83,6 +96,7 @@ def query(
     public_key: str | None,
     time_only: bool,
     timeout: float,
+    tcp: bool,
     very_dangerously_disable_verification: bool,
 ) -> None:
     """Query a Roughtime server for the current time."""
@@ -96,12 +110,16 @@ def query(
         )
         return
 
+    protocol: roughly.transports.Protocol = "tcp" if tcp else "udp"
+
     try:
         # The cast here is needed, but safe, because of the check above.
         key_bytes = None
         if public_key is not None:
             key_bytes = base64.b64decode(public_key)
-        response = asyncio.run(query_function(host, port, cast(Any, key_bytes), timeout=timeout))
+        response = asyncio.run(
+            query_function(host, port, cast(Any, key_bytes), timeout=timeout, protocol=protocol)
+        )
     except TimeoutError:
         click.echo("Request timed out", err=True)
         return
