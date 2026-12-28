@@ -2,6 +2,7 @@ import asyncio
 import base64
 import json
 import logging
+import os
 import time
 import traceback
 from collections import defaultdict
@@ -17,7 +18,7 @@ import roughly.errors
 import roughly.impeachment
 import roughly.server
 import roughly.transports
-from roughly.shared import DEFAULT_PORT
+from roughly.shared import DEFAULT_PORT, decode_ed25519_key
 
 # ruff: noqa: FBT001, FBT002
 
@@ -29,8 +30,10 @@ REASON_EXPLANATIONS: dict[roughly.errors.RoughtimeErrorReason, str] = {
         "The server signed timestamps for multiple requests at once."
         " This response could not be proven to be part of the signed batch."
     ),
+    "radius": "The server returned an invalid uncertainty radius.",
     "signature-response": "The server's response signature could not be verified.",
     "signature-certificate": "The server's delegation certificate signature could not be verified.",
+    "versions": "The server returned an invalid supported-versions list.",
 }
 
 
@@ -88,7 +91,9 @@ async def _very_dangerously_query(
     is_flag=True,
     help="Disable response verification. Only use this if you ABSOLUTELY know what you're doing!",
 )
+@click.pass_context
 def query(
+    ctx: click.Context,
     host: str,
     port: int,
     public_key: str | None,
@@ -102,41 +107,41 @@ def query(
     if very_dangerously_disable_verification:
         query_function = _very_dangerously_query
     elif public_key is None:
-        click.echo(
-            "Public key is required unless --very-dangerously-disable-verification is set",
-            err=True,
+        raise click.UsageError(
+            "Public key is required unless --very-dangerously-disable-verification is set"
         )
-        return
+
+    key_bytes = None
+    if public_key is not None:
+        try:
+            key_bytes = decode_ed25519_key(public_key, what="public key")
+        except ValueError as exc:
+            raise click.UsageError(str(exc)) from exc
 
     protocol: roughly.transports.Protocol = "tcp" if tcp else "udp"
 
     try:
         # The cast here is needed, but safe, because of the check above.
-        key_bytes = None
-        if public_key is not None:
-            key_bytes = base64.b64decode(public_key)
         response = asyncio.run(
             query_function(host, port, cast(Any, key_bytes), timeout=timeout, protocol=protocol)
         )
     except TimeoutError:
         click.echo("Request timed out", err=True)
-        return
+        ctx.exit(1)
     except roughly.errors.VerificationError as e:
         traceback.print_exc()
-        click.echo()
         click.echo("Response received but rejected during verification", err=True)
         explanation = REASON_EXPLANATIONS.get(e.reason)
         if explanation:
             click.echo(f"{e.reason}: {explanation}", err=True)
         else:
             click.echo(f"Reason: {e.reason}", err=True)
-        return
+        ctx.exit(1)
     except roughly.errors.RoughtimeError:
         traceback.print_exc()
-        click.echo()
         click.echo("A Roughtime protocol error occured while querying the server", err=True)
         click.echo("If you believe this is a bug, please file an issue", err=True)
-        return
+        ctx.exit(1)
 
     unix_time = response.signed_response.midpoint
     radius = response.signed_response.radius
@@ -157,26 +162,28 @@ _servers_option = click.option(
 
 
 def _load_servers(servers_path: Path | None) -> list[roughly.ecosystem.Server]:
-    if servers_path is None:
-        return roughly.ecosystem.load_default_ecosystem()
-    return roughly.ecosystem.load_ecosystem(servers_path)
+    source = str(servers_path) if servers_path is not None else "bundled ecosystem"
+    try:
+        if servers_path is None:
+            return roughly.ecosystem.load_default_ecosystem()
+        return roughly.ecosystem.load_ecosystem(servers_path)
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise click.UsageError(f"{source}: {exc}") from exc
 
 
-async def _show_status(servers_path: Path | None) -> None:
-    ecosystem = _load_servers(servers_path)
+async def _show_status(ecosystem: list[roughly.ecosystem.Server]) -> None:
     selected_servers = await roughly.ecosystem.reachable_servers(ecosystem)
 
     click.echo(
         f"Out of {len(ecosystem)} servers, {len(selected_servers)} yielded proper responses."
     )
-    failed_to_select = {server.name for server in ecosystem} - {
-        server.name for server in selected_servers
-    }
+    selected_keys = {server.public_key for server in selected_servers}
+    failed_to_select = [server for server in ecosystem if server.public_key not in selected_keys]
 
     if failed_to_select:
         click.echo("Failed to select the following servers:")
         for server in failed_to_select:
-            click.echo(f"- {server}")
+            click.echo(f"- {server.name}")
 
     click.echo("\nAvailable servers:")
     for server in selected_servers:
@@ -210,31 +217,34 @@ async def _show_status(servers_path: Path | None) -> None:
 @_servers_option
 def status(servers_path: Path | None) -> None:
     """Show which configured servers respond and what times they return."""
-    asyncio.run(_show_status(servers_path))
+    ecosystem = _load_servers(servers_path)
+    try:
+        asyncio.run(_show_status(ecosystem))
+    except (OSError, roughly.errors.RoughtimeError) as exc:
+        raise click.ClickException(str(exc)) from exc
 
 
 async def _measure(
     ecosystem: list[roughly.ecosystem.Server],
-) -> roughly.ecosystem.MalfeasanceReport:
+) -> list[roughly.ecosystem.QueryResult]:
     selected_servers = await roughly.ecosystem.pick_servers(ecosystem)
     click.echo("Selected servers for malfeasance testing:")
     for server in selected_servers:
         click.echo(f"- {server.name}")
-    responses = await roughly.ecosystem.query_servers(selected_servers)
-    return roughly.ecosystem.malfeasance_report(responses)
+    return await roughly.ecosystem.query_servers(selected_servers)
 
 
 async def _run_measurement(
-    servers_path: Path | None,
+    ecosystem: list[roughly.ecosystem.Server],
     always_write: bool = False,
     report_location: Path | None = None,
 ) -> None:
     report_location = report_location or _DEFAULT_REPORT
-    ecosystem = _load_servers(servers_path)
-    report = await _measure(ecosystem)
-    detected = roughly.ecosystem.confirm_malfeasance(report)
+    responses = await _measure(ecosystem)
+    detected = not roughly.ecosystem.responses_consistent(responses)
     click.echo("Malfeasance detected." if detected else "No malfeasance detected.")
     if detected or always_write:
+        report = roughly.ecosystem.malfeasance_report(responses)
         with report_location.open("w", encoding="utf-8") as f:
             json.dump(report, f, indent=2)
         click.echo(f"Report saved to '{report_location}'.")
@@ -243,7 +253,7 @@ async def _run_measurement(
         click.echo("Repeating the measurement.")
         await asyncio.sleep(1)
         follow_up = await _measure(ecosystem)
-        if roughly.ecosystem.confirm_malfeasance(follow_up):
+        if not roughly.ecosystem.responses_consistent(follow_up):
             click.echo("The second measurement also detected malfeasance.")
         else:
             click.echo("The second measurement was consistent.")
@@ -257,42 +267,23 @@ async def _run_measurement(
 )
 @click.option(
     "--report-location",
-    type=click.Path(path_type=Path),
+    type=click.Path(dir_okay=False, path_type=Path),
     help="Location to save the malfeasance report",
 )
 @_servers_option
 def measure(always_write: bool, report_location: Path | None, servers_path: Path | None) -> None:
     """Check signed timestamps across servers for contradictions."""
+    ecosystem = _load_servers(servers_path)
     try:
         asyncio.run(
             _run_measurement(
+                ecosystem,
                 always_write=always_write,
                 report_location=report_location,
-                servers_path=servers_path,
             )
         )
-    except roughly.errors.RoughtimeError as exc:
+    except (OSError, roughly.errors.RoughtimeError) as exc:
         raise click.ClickException(str(exc)) from exc
-
-
-def _load_impeachment_servers(path: Path | None) -> list[roughly.ecosystem.Server]:
-    source = str(path) if path is not None else "bundled ecosystem"
-    try:
-        servers = _load_servers(path)
-    except (OSError, KeyError, TypeError, ValueError) as exc:
-        raise click.UsageError(f"{source}: {exc}") from exc
-
-    ed25519_servers: list[roughly.ecosystem.Server] = []
-    for server in servers:
-        try:
-            roughly.ecosystem.operator_name(server.name)
-        except (TypeError, ValueError) as exc:
-            raise click.UsageError(f"{source}: {exc}") from exc
-        if server.public_key_type == "ed25519":
-            if len(server.public_key) != roughly.ecosystem.ED25519_PUBLIC_KEY_SIZE:
-                raise click.UsageError(f"{source}: Invalid public key for {server.name!r}")
-            ed25519_servers.append(server)
-    return ed25519_servers
 
 
 def _report_contradictions(
@@ -387,7 +378,7 @@ def impeach(
     allow_unlisted: bool,
 ) -> None:
     """Decide whom to impeach from signed reports (default: malfeasance_report.json)."""
-    servers = _load_impeachment_servers(servers_path)
+    servers = _load_servers(servers_path)
     known_keys = {server.public_key for server in servers}
 
     key_pairs: set[roughly.impeachment.Pair[bytes]] = set()
@@ -399,10 +390,7 @@ def impeach(
             servers, by_operator=policy == "least-operators"
         )
     except (TypeError, ValueError) as exc:
-        source = "bundled ecosystem"
-        if servers_path is not None:
-            source = str(servers_path)
-
+        source = str(servers_path) if servers_path is not None else "bundled ecosystem"
         raise click.UsageError(f"{source}: {exc}") from exc
 
     pairs = _group_pairs(groups_by_key, key_pairs)
@@ -497,15 +485,17 @@ def serve(
     no_tcp: bool,
 ) -> None:
     """Run a Roughtime server."""
-    key_bytes = base64.b64decode(private_key) if private_key else None
-
-    config = roughly.server.Server.create(
-        key_bytes,
-        validity_seconds=validity_seconds,
-        radius=radius,
-        grease=not no_grease,
-        grease_probability=grease_probability,
-    )
+    try:
+        key_bytes = decode_ed25519_key(private_key, what="private key") if private_key else None
+        config = roughly.server.Server.create(
+            key_bytes,
+            validity_seconds=validity_seconds,
+            radius=radius,
+            grease=not no_grease,
+            grease_probability=grease_probability,
+        )
+    except (ValueError, roughly.errors.FormatError) as exc:
+        raise click.UsageError(str(exc)) from exc
 
     pub_bytes = roughly.server.public_key_bytes(config.long_term_key)
     public_key_b64 = base64.b64encode(pub_bytes).decode()
@@ -528,13 +518,29 @@ def keygen() -> None:
     output_data = f"ROUGHLY_PRIVATE_KEY={base64.b64encode(private_key_bytes).decode()}"
 
     path = Path(".env")
+    if path.is_symlink():
+        raise click.ClickException(f"Refusing to write private key to symlink '{path}'.")
     if path.exists() and not click.confirm(
         "'.env' file already exists. Overwrite?", default=False, show_default=True
     ):
         click.echo("Aborting key generation.")
         return
 
-    with path.open("w", encoding="utf-8") as f:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError as exc:
+        raise click.ClickException(f"Failed to open '{path}': {exc}") from exc
+
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        file_obj = os.fdopen(fd, "w", encoding="utf-8")
+    except OSError as exc:
+        os.close(fd)
+        raise click.ClickException(f"Failed to write '{path}': {exc}") from exc
+
+    with file_obj as f:
         f.write(output_data + "\n")
 
     click.echo(f"Public key (base64): {base64.b64encode(pub_key_bytes).decode()}")

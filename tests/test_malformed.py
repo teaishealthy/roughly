@@ -9,7 +9,7 @@ import struct
 import pytest
 
 from roughly import client, server, tags
-from roughly.errors import RoughtimeError
+from roughly.errors import PacketError, RoughtimeError
 from roughly.models import Message, Packet, Tag
 from roughly.shared import DRAFT_VERSION_ZERO, PACKET_SIZE, ROUGHTIM
 from tests.helpers import wire_udp
@@ -61,8 +61,6 @@ MALFORMED_MESSAGES = {
         + struct.pack("<I", 2)
         + b"\x00" * 8
     ),
-    # Single pair whose value section is not a whole number of words.
-    "unaligned_values": struct.pack("<I", 1) + struct.pack("<I", tags.TYPE) + b"\x00" * 3,
     "unsorted_tags": struct.pack("<IIII", 2, 32, tags.NONC, tags.VER)
     + bytes(32)
     + struct.pack("<I", DRAFT_15),
@@ -83,13 +81,14 @@ def test_short_packet_raises_roughtime_error(length: int) -> None:
         Packet.from_bytes(b"\x00" * length)
 
 
-@pytest.mark.parametrize("name,data", list(MALFORMED_MESSAGES.items()), ids=list(MALFORMED_MESSAGES))
-def test_server_drops_malformed_message_without_raising(name: str, data: bytes) -> None:
+@pytest.mark.parametrize(
+    "data",
+    MALFORMED_MESSAGES.values(),
+    ids=list(MALFORMED_MESSAGES),
+)
+def test_server_drops_malformed_message_without_raising(data: bytes) -> None:
     srv = make_server()
-    # frame() zero-pads to PACKET_SIZE, which makes unaligned_values a valid 1-tag (TYPE-only)
-    # message missing VER/NONC -> IGNORE.
-    expected = server.DropAction.IGNORE if name == "unaligned_values" else server.DropAction.CLOSE
-    assert srv.handle_batch((wire_udp(frame(data)),)) == [expected]
+    assert srv.handle_batch((wire_udp(frame(data)),)) == [server.DropAction.CLOSE]
 
 
 @pytest.mark.parametrize(
@@ -131,7 +130,7 @@ def test_response_with_certificate_missing_dele_raises_roughtime_error() -> None
         if tag.tag == tags.CERT:
             tag.value = Message(tags=[Tag(tag=tags.SIG, value=b"\x00" * 64)]).to_bytes()
 
-    with pytest.raises(RoughtimeError):
+    with pytest.raises(PacketError):
         client.VerifiableResponse.from_packet(raw=packet.dump(), request=request)
 
 

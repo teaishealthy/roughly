@@ -141,6 +141,6 @@ def decide(
     for component in _components(uncovered):
         best = _unique_minimum(component)
         if not best:
-            return Verdict(frozenset())
+            return Verdict(frozenset(), unresolved=len(uncovered))
         targets |= best
     return Verdict(targets)

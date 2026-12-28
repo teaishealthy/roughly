@@ -33,22 +33,24 @@ from roughly.shared import (
     DELEGATION_CONTEXT_STRING,
     DELEGATION_CONTEXT_STRING_OLD,
     DRAFT_VERSION_ZERO,
-    GOOGLE_ROUGHTIME_SENTINEL,
+    GOOGLE_ROUGHTIME_VERSION,
+    MAX_MERKLE_HEIGHT,
+    MICROSECONDS_PER_SECOND,
     PACKET_SIZE,
     RFC_DELEGATION_CONTEXT_STRING,
     RFC_VERSION,
+    SUPPORTED_VERSIONS,
     UINT32_MAX,
     ProfileKey,
     ProtocolProfile,
     build_supported_versions,
     find_by_tag,
     format_versions,
-    is_draft_version,
     partial_sha512,
     pop_by_tag,
     unpack_uint32,
     unpack_uint32_list,
-    versions_strictly_increasing,
+    validate_ver_list,
 )
 from roughly.transports import (
     DropAction,
@@ -56,6 +58,8 @@ from roughly.transports import (
     WireRequest,
     _start_tcp_server,
     _start_udp_server,
+    _TCPServer,
+    _UDPServer,
 )
 
 random = SystemRandom()
@@ -64,11 +68,18 @@ logger = logging.getLogger(__name__)
 
 
 DEFAULT_RADIUS = 3
-CLIENT_VERSIONS_SUPPORTED = (RFC_VERSION, *build_supported_versions(10, 15))
+CLIENT_VERSIONS_SUPPORTED = (
+    RFC_VERSION,
+    *build_supported_versions(10, 15),
+    GOOGLE_ROUGHTIME_VERSION,
+)
 
 CERT_VALIDITY = 60 * 60  # 1 hour
 
 GREASE_PROBABILITY = 0.001
+
+MAX_BATCH_SIZE = 1024
+MAX_QUEUE_SIZE = 4096
 
 
 def grease_add_undefined_tag(
@@ -105,7 +116,7 @@ def grease_change_version(server: Server, profile: ProtocolProfile, message: Mes
             break
     srep.version = candidate
 
-    new_srep_raw = srep.to_bytes()
+    new_srep_raw = srep.to_bytes(profile=profile)
     new_sig = server.certificates.delegated_key.sign(profile.response_context + new_srep_raw)
 
     sig_tag = pop_by_tag(message.tags, tags.SIG)
@@ -127,7 +138,7 @@ def grease_change_time(
     srep = SignedResponse.from_bytes(srep_raw.value, profile=profile)
 
     srep.midpoint = random.randint(0, 0x100000000)
-    new_srep_raw = srep.to_bytes()
+    new_srep_raw = srep.to_bytes(profile=profile)
     message.tags.append(Tag(tag=tags.SREP, value=new_srep_raw))
     message.tags.sort(key=lambda t: t.tag)
     return message
@@ -188,13 +199,9 @@ def create_certificate(
     max_time: int,
     delegation_string: bytes,
     *,
-    cert_times_in_microseconds: bool = False,
+    profile: ProtocolProfile | None = None,
 ) -> Certificate:
     """Create and sign a delegation certificate."""
-    if cert_times_in_microseconds:
-        min_time *= 1_000_000
-        max_time *= 1_000_000
-
     return Certificate.signed(
         Delegation(
             min_time=min_time,
@@ -203,6 +210,7 @@ def create_certificate(
         ),
         private_key=long_term_key,
         context_string=delegation_string,
+        profile=profile,
     )
 
 
@@ -212,6 +220,8 @@ class CertificateStore(NamedTuple):
     certs: dict[bytes, Certificate]
     """Keyed on delegation_context bytes."""
     google_cert: Certificate
+    mjd_cert: Certificate
+    min_time: int
     expiry: int
     delegated_key: ed25519.Ed25519PrivateKey
 
@@ -223,26 +233,37 @@ class CertificateStore(NamedTuple):
         now: int,
         validity_seconds: int | None = None,
     ) -> CertificateStore:
+        effective_validity = CERT_VALIDITY if validity_seconds is None else validity_seconds
+        if effective_validity <= 0:
+            raise ValueError("validity_seconds must be positive")
         delegated_key = generate_key()
-        expiry = now + (CERT_VALIDITY if validity_seconds is None else validity_seconds)
+        expiry = now + effective_validity
 
-        def make_cert(context: bytes, *, cert_times_in_microseconds: bool = False) -> Certificate:
+        def make_cert(
+            context: bytes,
+            *,
+            profile: ProtocolProfile | None = None,
+        ) -> Certificate:
             return create_certificate(
                 long_term_key,
                 delegated_key,
                 now,
                 expiry,
                 context,
-                cert_times_in_microseconds=cert_times_in_microseconds,
+                profile=profile,
             )
 
+        google_profile = ProtocolProfile.from_version(GOOGLE_ROUGHTIME_VERSION)
+        mjd_profile = ProtocolProfile.from_version(DRAFT_VERSION_ZERO | 7)
         return cls(
             certs={
                 RFC_DELEGATION_CONTEXT_STRING: make_cert(RFC_DELEGATION_CONTEXT_STRING),
                 DELEGATION_CONTEXT_STRING: make_cert(DELEGATION_CONTEXT_STRING),
                 DELEGATION_CONTEXT_STRING_OLD: make_cert(DELEGATION_CONTEXT_STRING_OLD),
             },
-            google_cert=make_cert(DELEGATION_CONTEXT_STRING_OLD, cert_times_in_microseconds=True),
+            google_cert=make_cert(DELEGATION_CONTEXT_STRING_OLD, profile=google_profile),
+            mjd_cert=make_cert(DELEGATION_CONTEXT_STRING, profile=mjd_profile),
+            min_time=now,
             expiry=expiry,
             delegated_key=delegated_key,
         )
@@ -269,7 +290,30 @@ class Server:
         grease: bool,
         grease_probability: float,
         window_ms: float = 5.0,
+        max_batch_size: int = MAX_BATCH_SIZE,
+        max_queue_size: int = MAX_QUEUE_SIZE,
     ) -> None:
+        if not versions or any(version not in SUPPORTED_VERSIONS for version in versions):
+            raise FormatError("VERS must contain supported Roughtime version numbers")
+        max_radius = (
+            UINT32_MAX // MICROSECONDS_PER_SECOND
+            if any(
+                (p := ProtocolProfile.from_version(v)).midpoint_in_microseconds or p.use_mjd
+                for v in versions
+            )
+            else UINT32_MAX
+        )
+        if not 0 < radius <= max_radius:
+            raise FormatError(f"RADI must be in 1..{max_radius}")
+        if max_batch_size <= 0:
+            raise ValueError("max_batch_size must be positive")
+        if max_batch_size > (1 << MAX_MERKLE_HEIGHT):
+            raise ValueError(
+                f"max_batch_size exceeds maximum Merkle tree capacity ({1 << MAX_MERKLE_HEIGHT})"
+            )
+        if max_queue_size <= 0:
+            raise ValueError("max_queue_size must be positive")
+
         self.long_term_key: ed25519.Ed25519PrivateKey = long_term_key
         self.certificates: CertificateStore = certificates
         self.validity_seconds: int | None = validity_seconds
@@ -279,10 +323,10 @@ class Server:
         self.grease_probability: float = grease_probability
 
         self.window_ms: float = window_ms
+        self.max_batch_size: int = max_batch_size
+        self.max_queue_size: int = max_queue_size
 
-        self.queue: asyncio.Queue[WireRequest] = asyncio.Queue()
-
-
+        self.queue: asyncio.Queue[WireRequest] = asyncio.Queue(maxsize=max_queue_size)
 
     def _parse_request(
         self,
@@ -347,9 +391,16 @@ class Server:
             groups[profile.key].append((req_id, req, profile))
 
         midpoint = self.get_time()
+        if not (self.certificates.min_time <= midpoint <= self.certificates.expiry):
+            logger.info("Server delegation certificate outside validity window, refreshing")
+            self.refresh(now=midpoint)
 
         for group in groups.values():
-            self._process_group(group, midpoint, responses)
+            profile = group[0][2]
+            max_height = profile.max_merkle_height
+            max_group_size = min(self.max_batch_size, 1 << max_height)
+            for offset in range(0, len(group), max_group_size):
+                self._process_group(group[offset : offset + max_group_size], midpoint, responses)
 
         return responses
 
@@ -361,43 +412,48 @@ class Server:
     ) -> None:
         ((_, _, profile), *_) = group
 
-        try:
-            radius_wire = _radius_on_wire(self.radius, profile)
-        except FormatError:
-            logger.exception("Dropping requests with an invalid response radius")
-            for req_id, _, _ in group:
-                output[req_id] = DropAction.CLOSE
-            return
-
         requests_only = [req for _, req, _ in group]
         root, levels = build_merkle_tree(profile, requests_only)
 
-        signed_responses: dict[ProtocolProfile, tuple[SignedResponse, bytes, Certificate]] = {}
+        signed_responses: dict[
+            ProtocolProfile, tuple[SignedResponse, bytes, Certificate] | None
+        ] = {}
 
         for merkle_idx, (req_id, req, req_profile) in enumerate(group):
             if req_profile not in signed_responses:
-                midpoint_wire = (
-                    midpoint * 1_000_000 if req_profile.midpoint_in_microseconds else midpoint
-                )
                 srep = SignedResponse(
-                    radius=radius_wire,
-                    midpoint=midpoint_wire,
+                    radius=self.radius,
+                    midpoint=midpoint,
                     root=root,
                     version=req_profile.version,
                     versions=self.versions,
                 )
-                sig = self.certificates.delegated_key.sign(
-                    req_profile.response_context + srep.to_bytes()
-                )
-                cert = pick_cert(certificates=self.certificates, profile=req_profile)
-                signed_responses[req_profile] = (srep, sig, cert)
+                try:
+                    srep_raw = srep.to_bytes(profile=req_profile)
+                except FormatError:
+                    logger.exception(
+                        "Dropping requests with invalid response time for version %#x",
+                        req_profile.version,
+                    )
+                    signed_responses[req_profile] = None
+                else:
+                    sig = self.certificates.delegated_key.sign(
+                        req_profile.response_context + srep_raw
+                    )
+                    cert = pick_cert(certificates=self.certificates, profile=req_profile)
+                    signed_responses[req_profile] = (srep, sig, cert)
 
-            srep, sig, cert = signed_responses[req_profile]
+            signed = signed_responses[req_profile]
+            if signed is None:
+                output[req_id] = DropAction.CLOSE
+                continue
+
+            srep, sig, cert = signed
             path = get_merkle_path(levels, merkle_idx)
             response = Response(
                 signature=sig,
                 nonce=req.nonce,
-                type=tags.TYPE_RESPONSE if req_profile.packet_framing else None,
+                type=tags.TYPE_RESPONSE if req_profile.type_tag_required else None,
                 path=path,
                 signed_response=srep,
                 certificate=cert,
@@ -419,31 +475,33 @@ class Server:
                 continue
             output[req_id] = raw
 
+    async def _complete_request(self, req: WireRequest, result: bytes | DropAction) -> None:
+        try:
+            await req.complete(result)
+        except Exception:
+            logger.exception("Failed to deliver response for %s request", req.protocol)
+
     async def _batch_processor(self, *, window_ms: float) -> None:
         loop = asyncio.get_running_loop()
         while True:
             batch = [await self.queue.get()]
             deadline = loop.time() + window_ms / 1000
-            while (remaining := deadline - loop.time()) > 0:
+            while len(batch) < self.max_batch_size and (remaining := deadline - loop.time()) > 0:
                 try:
                     batch.append(await asyncio.wait_for(self.queue.get(), timeout=remaining))
                 except TimeoutError:
                     break
-
-            if self.certificates.expiry < self.get_time():
-                logger.info("Server key expired, refreshing")
-                self.refresh()
 
             try:
                 responses = self.handle_batch(batch)
             except Exception:
                 logger.exception("Batch processing failed, dropping %d request(s)", len(batch))
                 for req in batch:
-                    await req.complete(DropAction.CLOSE)
+                    await self._complete_request(req, DropAction.CLOSE)
                 continue
 
             for resp, req in zip(responses, batch, strict=True):
-                await req.complete(resp)
+                await self._complete_request(req, resp)
 
     async def serve(
         self,
@@ -462,28 +520,28 @@ class Server:
         if not ports:
             raise ValueError("At least one port must be specified")
 
-        udp_transports: list[asyncio.DatagramTransport] = []
-        tcp_servers: list[asyncio.AbstractServer] = []
+        udp_servers: list[_UDPServer] = []
+        tcp_servers: list[_TCPServer] = []
         task: asyncio.Task[None] | None = None
 
         try:
             for p in ports:
-                udp_transport = await _start_udp_server(lambda: UDPHandler(self), host, p)
-                udp_transports.append(udp_transport)
+                udp_server = await _start_udp_server(lambda: UDPHandler(self), host, p)
+                udp_servers.append(udp_server)
                 if tcp:
-                    tcp_port = p or udp_transport.get_extra_info("sockname")[1]
+                    tcp_port = p or udp_server.get_extra_info("sockname")[1]
                     tcp_servers.append(await _start_tcp_server(self.queue, host, tcp_port))
 
             task = asyncio.get_running_loop().create_task(
                 self._batch_processor(window_ms=self.window_ms)
             )
-            await asyncio.Event().wait()
+            await task
         finally:
-            for udp_transport in udp_transports:
-                udp_transport.close()
+            for udp_server in udp_servers:
+                udp_server.close()
             for tcp_server in tcp_servers:
                 tcp_server.close()
-            if task is not None:
+            if task is not None and not task.done():
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
@@ -504,29 +562,17 @@ class Server:
         versions: Sequence[int] | None = None,
         grease: bool = False,
         grease_probability: float | None = None,
+        max_batch_size: int = MAX_BATCH_SIZE,
+        max_queue_size: int = MAX_QUEUE_SIZE,
     ) -> Server:
-        if not 0 < radius <= UINT32_MAX:
-            raise FormatError("RADI must be a nonzero uint32 value")
         server_versions = (
             CLIENT_VERSIONS_SUPPORTED if versions is None else tuple(sorted(set(versions)))
         )
-        if not server_versions or any(
-            not 0 <= version <= UINT32_MAX
-            or (version != RFC_VERSION and not is_draft_version(version))
-            for version in server_versions
-        ):
-            raise FormatError("VERS must contain supported IETF Roughtime version numbers")
-        for version in server_versions:
-            max_versions = ProtocolProfile.from_version(version).max_versions
-            if max_versions is not None and len(server_versions) > max_versions:
-                raise FormatError(
-                    f"VERS contains {len(server_versions)} entries (max {max_versions})"
-                )
 
         if grease_probability is None:
             grease_probability = GREASE_PROBABILITY
 
-        long_term = load_key(private_key) if private_key else generate_key()
+        long_term = load_key(private_key) if private_key is not None else generate_key()
         certificates = CertificateStore.create(
             long_term, now=cls.get_time(), validity_seconds=validity_seconds
         )
@@ -539,11 +585,15 @@ class Server:
             versions=server_versions,
             grease=grease,
             grease_probability=grease_probability,
+            max_batch_size=max_batch_size,
+            max_queue_size=max_queue_size,
         )
 
-    def refresh(self) -> None:
+    def refresh(self, *, now: int | None = None) -> None:
         self.certificates = self.certificates.refresh(
-            self.long_term_key, now=self.get_time(), validity_seconds=self.validity_seconds
+            self.long_term_key,
+            now=self.get_time() if now is None else now,
+            validity_seconds=self.validity_seconds,
         )
 
 
@@ -555,6 +605,7 @@ class Request(NamedTuple):
 
     type: int | None
     srv: bytes | None
+    framed: bool
 
     @classmethod
     def from_bytes(cls, wire: WireRequest) -> Request | None:
@@ -562,7 +613,7 @@ class Request(NamedTuple):
         msg_tags = packet.message.tags
 
         if not packet.framed:
-            versions = (GOOGLE_ROUGHTIME_SENTINEL,)
+            versions = (GOOGLE_ROUGHTIME_VERSION,)
         else:
             ver = find_by_tag(msg_tags, tags.VER)
             if ver is None:
@@ -585,6 +636,7 @@ class Request(NamedTuple):
             type=type,
             nonce=nonc.value,
             srv=srv.value if srv else None,
+            framed=packet.framed,
         )
 
     def validate(self, profile: ProtocolProfile) -> bool:
@@ -593,24 +645,21 @@ class Request(NamedTuple):
         Returns False for requests that RFC 10049 says MUST be ignored, and raises
         PacketError for malformed tag values.
         """
+        if self.framed != profile.packet_framing:
+            return False
+
         if profile.type_tag_required and (self.type is None or self.type != tags.TYPE_REQUEST):
             return False
 
         if len(self.nonce) != profile.nonce_size:
             raise PacketError(f"Invalid NONC size {len(self.nonce)}, expected {profile.nonce_size}")
 
-        max_versions = profile.max_versions
-        if max_versions is not None and len(self.versions) > max_versions:
-            raise PacketError(f"VER contains {len(self.versions)} entries (max {max_versions})")
-        if profile.sorted_versions and not versions_strictly_increasing(self.versions):
-            raise PacketError("VER list must be strictly ascending and unique")
+        validate_ver_list(self.versions, (profile,), error_cls=PacketError)
 
         return True
 
 
 def select_version(client: Sequence[int], server_set: frozenset[int]) -> int | None:
-    if GOOGLE_ROUGHTIME_SENTINEL in client:
-        return GOOGLE_ROUGHTIME_SENTINEL
     common = set(client) & server_set
     if RFC_VERSION in common:
         return RFC_VERSION
@@ -618,17 +667,25 @@ def select_version(client: Sequence[int], server_set: frozenset[int]) -> int | N
 
 
 def build_merkle_tree(
-    profile: ProtocolProfile, requests: Sequence[Request]
+    profile: ProtocolProfile,
+    requests: Sequence[Request],
+    *,
+    max_height: int | None = None,
 ) -> tuple[bytes, list[list[bytes]]]:
+    if not requests:
+        raise ValueError("Cannot build Merkle tree from empty requests")
+    height_limit = profile.max_merkle_height if max_height is None else max_height
+    height = (len(requests) - 1).bit_length()
+    if height > height_limit:
+        raise ValueError(f"Merkle tree height {height} exceeds maximum {height_limit}")
+
     leaves: list[bytes] = []
 
     for r in requests:
         raw = r.wire.data if profile.leaf_from_request else r.nonce
         leaves.append(profile.hasher(b"\x00" + raw))
 
-    size = 1
-    while size < len(leaves):
-        size *= 2
+    size = 1 << height
     while len(leaves) < size:
         leaves.append(leaves[-1])
 
@@ -656,14 +713,9 @@ def get_merkle_path(levels: list[list[bytes]], index: int) -> list[bytes]:
     return path
 
 
-def _radius_on_wire(radius: int, profile: ProtocolProfile) -> int:
-    radius_wire = radius * 1_000_000 if profile.midpoint_in_microseconds else radius
-    if not 0 < radius_wire <= UINT32_MAX:
-        raise FormatError("RADI must fit a nonzero uint32 in the negotiated version's units")
-    return radius_wire
-
-
 def pick_cert(*, certificates: CertificateStore, profile: ProtocolProfile) -> Certificate:
     if not profile.packet_framing:  # Google
         return certificates.google_cert
+    if profile.use_mjd:
+        return certificates.mjd_cert
     return certificates.certs[profile.delegation_context]

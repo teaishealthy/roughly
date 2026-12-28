@@ -3,27 +3,32 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import enum
+import errno
 import logging
-import struct
+import socket
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 from roughly.errors import PacketError, RoughtimeError
 from roughly.models import Packet
+from roughly.shared import PACKET_SIZE
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Sequence
 
     from roughly.server import Server
 
 type Protocol = Literal["udp", "tcp"]
+type UDPPeer = tuple[str, int] | tuple[str, int, int, int]
 
 logger = logging.getLogger(__name__)
 
 TCP_MAX_MSG_LEN = 4096
 TCP_READ_TIMEOUT = 5.0
 TCP_CONNECTION_TIMEOUT = 60.0
+TCP_CLOSE_TIMEOUT = 1.0
 TCP_MAX_IN_FLIGHT = 16
 TCP_MAX_CONNECTIONS = 1024
+UDP_MAX_PACKET_SIZE = 4096
 
 
 class DropAction(enum.Enum):
@@ -42,12 +47,12 @@ class WireRequest(NamedTuple):
 class QueueDatagramProtocol(asyncio.DatagramProtocol):
     def __init__(self) -> None:
         self.transport: asyncio.DatagramTransport | None = None
-        self.queue: asyncio.Queue[tuple[bytes, tuple[str, int]] | Exception] = asyncio.Queue()
+        self.queue: asyncio.Queue[tuple[bytes, UDPPeer] | Exception] = asyncio.Queue()
 
     def connection_made(self, transport: asyncio.DatagramTransport) -> None:
         self.transport = transport
 
-    def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+    def datagram_received(self, data: bytes, addr: UDPPeer) -> None:
         self.queue.put_nowait((data, addr))
 
     def error_received(self, exc: Exception) -> None:
@@ -97,11 +102,7 @@ async def _read_tcp_packet(
             f"TCP connection closed while reading header ({len(exc.partial)} bytes received)"
         ) from exc
 
-    magic, msg_len = struct.unpack("<QI", header)
-    if magic != Packet.magic:
-        raise PacketError(f"Expected magic {Packet.magic:#x}, got {magic:#x}")
-    if msg_len > max_msg_len:
-        raise PacketError(f"Declared message length {msg_len} exceeds maximum {max_msg_len}")
+    msg_len = Packet.parse_header(header, max_msg_len=max_msg_len)
 
     try:
         body = await reader.readexactly(msg_len)
@@ -132,6 +133,15 @@ async def _send_tcp(
         await _close_stream(writer)
 
 
+def validate_protocol(value: object, *, what: str = "transport protocol") -> Protocol:
+    """Validate and narrow a transport protocol name."""
+    if value == "udp":
+        return "udp"
+    if value == "tcp":
+        return "tcp"
+    raise ValueError(f"Unsupported {what}: {value!r}")
+
+
 async def send_packet(
     host: str,
     port: int,
@@ -139,39 +149,159 @@ async def send_packet(
     *,
     protocol: Protocol = "udp",
 ) -> bytes:
-    if protocol == "udp":
+    validated = validate_protocol(protocol)
+    if validated == "udp":
         return await _send_udp(host, port, payload)
-    if protocol == "tcp":
-        return await _send_tcp(host, port, payload)
-    raise ValueError(f"Unsupported transport protocol: {protocol!r}")
+    return await _send_tcp(host, port, payload)
 
 
 class UDPHandler(asyncio.DatagramProtocol):
-    def __init__(self, server: Server) -> None:
+    def __init__(
+        self,
+        server: Server,
+        *,
+        max_packet_size: int = UDP_MAX_PACKET_SIZE,
+    ) -> None:
+        if max_packet_size < PACKET_SIZE:
+            raise ValueError(f"max_packet_size must be at least {PACKET_SIZE}")
         self.server = server
+        self.max_packet_size = max_packet_size
         self.transport: asyncio.DatagramTransport | None = None
 
     def connection_made(self, transport: asyncio.DatagramTransport) -> None:
         self.transport = transport
 
-    def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
-        async def complete(result: bytes | DropAction) -> None:
-            if self.transport and isinstance(result, bytes):
-                self.transport.sendto(result, (addr[0], addr[1]))
+    def connection_lost(self, exc: Exception | None) -> None:
+        del exc
+        self.transport = None
 
-        self.server.queue.put_nowait(WireRequest(data=data, protocol="udp", complete=complete))
+    def datagram_received(self, data: bytes, addr: UDPPeer) -> None:
+        if len(data) < PACKET_SIZE or len(data) > self.max_packet_size:
+            logger.debug(
+                "Dropped UDP datagram of invalid size %d from %s (allowed: %d..%d)",
+                len(data),
+                addr,
+                PACKET_SIZE,
+                self.max_packet_size,
+            )
+            return
+
+        async def complete(result: bytes | DropAction) -> None:
+            transport = self.transport
+            if transport is None or transport.is_closing() or not isinstance(result, bytes):
+                return
+            try:
+                transport.sendto(result, addr)
+            except OSError:
+                logger.debug("Failed to send UDP response to %s", addr, exc_info=True)
+
+        try:
+            self.server.queue.put_nowait(WireRequest(data=data, protocol="udp", complete=complete))
+        except asyncio.QueueFull:
+            logger.debug("Server queue full, dropping UDP request from %s", addr)
+
+
+class _UDPServer:
+    def __init__(self, transports: Sequence[asyncio.DatagramTransport]) -> None:
+        self.transports = tuple(transports)
+
+    @property
+    def sockets(self) -> tuple[socket.socket, ...]:
+        return tuple(
+            sock
+            for transport in self.transports
+            if (sock := transport.get_extra_info("socket")) is not None
+        )
+
+    def get_extra_info(self, name: str, default: Any = None) -> Any:
+        if not self.transports:
+            return default
+        return self.transports[0].get_extra_info(name, default)
+
+    def is_closing(self) -> bool:
+        return all(transport.is_closing() for transport in self.transports)
+
+    def close(self) -> None:
+        for transport in self.transports:
+            transport.close()
+
+
+def _bind_udp_socket(
+    af: int,
+    socktype: int,
+    proto: int,
+    bind_addr: Any,
+) -> socket.socket | None:
+    try:
+        sock = socket.socket(af, socktype, proto)
+    except OSError:
+        logger.debug("Skipping unsupported UDP socket (%r, %r, %r)", af, socktype, proto)
+        return None
+
+    if af == socket.AF_INET6 and hasattr(socket, "IPPROTO_IPV6") and hasattr(socket, "IPV6_V6ONLY"):
+        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+
+    try:
+        sock.bind(bind_addr)
+    except OSError as err:
+        sock.close()
+        if err.errno == errno.EADDRNOTAVAIL:
+            logger.debug("Skipping unavailable UDP bind address %r", bind_addr)
+            return None
+        raise
+
+    sock.settimeout(0.0)
+    return sock
 
 
 async def _start_udp_server(
     factory: Callable[[], asyncio.DatagramProtocol],
     host: str,
     port: int,
-) -> asyncio.DatagramTransport:
+) -> _UDPServer:
     loop = asyncio.get_running_loop()
-    transport, _ = await loop.create_datagram_endpoint(factory, local_addr=(host, port))
-    bound_host, bound_port = transport.get_extra_info("sockname")[:2]
-    logger.info("Listening on UDP %s:%d", bound_host, bound_port)
-    return transport
+    infos = await loop.getaddrinfo(
+        host or None,
+        port,
+        type=socket.SOCK_DGRAM,
+        flags=socket.AI_PASSIVE,
+    )
+    unique_infos = list(
+        dict.fromkeys((af, socktype, proto, sa) for af, socktype, proto, _, sa in infos)
+    )
+
+    sockets: list[socket.socket] = []
+    transports: list[asyncio.DatagramTransport] = []
+    bound_port: int | None = None
+    completed = False
+    try:
+        for af, socktype, proto, sa in unique_infos:
+            bind_addr = (sa[0], bound_port, *sa[2:]) if port == 0 and bound_port is not None else sa
+            sock = _bind_udp_socket(af, socktype, proto, bind_addr)
+            if sock is None:
+                continue
+            sockets.append(sock)
+            if bound_port is None:
+                bound_port = sock.getsockname()[1]
+
+        if not sockets:
+            raise OSError(f"Could not bind UDP socket on any address for {host!r}:{port}")
+
+        for sock in sockets:
+            transport, _ = await loop.create_datagram_endpoint(factory, sock=sock)
+            transports.append(transport)
+            bound_host, actual_port = transport.get_extra_info("sockname")[:2]
+            logger.info("Listening on UDP %s:%d", bound_host, actual_port)
+
+        completed = True
+    finally:
+        if not completed:
+            for transport in transports:
+                transport.close()
+            for sock in sockets[len(transports) :]:
+                sock.close()
+
+    return _UDPServer(transports)
 
 
 class _TCPConnection:
@@ -186,6 +316,7 @@ class _TCPConnection:
         read_timeout: float,
         connection_timeout: float,
         max_in_flight: int,
+        close_timeout: float = TCP_CLOSE_TIMEOUT,
     ) -> None:
         self.reader = reader
         self.writer = writer
@@ -194,19 +325,26 @@ class _TCPConnection:
         self.max_msg_len = max_msg_len
         self.read_timeout = read_timeout
         self.connection_timeout = connection_timeout
+        self.close_timeout = close_timeout
         self.max_in_flight = max_in_flight
 
         self.resp_queue: asyncio.Queue[bytes | None] = asyncio.Queue()
         self.closed = False
+        self._abort = False
         self.read_done = False
         self.in_flight = 0
         self._writer_task: asyncio.Task[None] | None = None
 
-    def request_close(self) -> None:
+    def request_close(self, *, abort: bool = False) -> None:
+        if abort:
+            self._abort = True
         if not self.closed:
             self.closed = True
             if self._writer_task is not None and self._writer_task is not asyncio.current_task():
                 self._writer_task.cancel()
+        if abort:
+            self.writer.transport.abort()
+        else:
             self.writer.close()
 
     def _maybe_finish_writer(self) -> None:
@@ -233,17 +371,10 @@ class _TCPConnection:
                     "TCP %s exceeded max_in_flight (%d), closing", self.addr, self.max_in_flight
                 )
                 return None
-            magic, msg_len = struct.unpack("<QI", header)
-            if magic != Packet.magic:
-                logger.debug("TCP %s sent invalid magic, closing", self.addr)
-                return None
-            if msg_len > self.max_msg_len:
-                logger.debug(
-                    "TCP %s declared oversized message (%d > %d), closing",
-                    self.addr,
-                    msg_len,
-                    self.max_msg_len,
-                )
+            try:
+                msg_len = Packet.parse_header(header, max_msg_len=self.max_msg_len)
+            except PacketError as exc:
+                logger.debug("TCP %s %s, closing", self.addr, exc)
                 return None
             data = await self.reader.readexactly(msg_len)
         return header + data
@@ -257,7 +388,7 @@ class _TCPConnection:
                 self._maybe_finish_writer()
         except (ConnectionError, OSError):
             logger.debug("TCP %s write failed, closing", self.addr)
-            self.request_close()
+            self.request_close(abort=True)
 
     async def _reader_loop(self) -> None:
         while not self.closed:
@@ -285,9 +416,15 @@ class _TCPConnection:
                 return
 
             self.in_flight += 1
-            self.queue.put_nowait(
-                WireRequest(data=packet, protocol="tcp", complete=self.complete)
-            )
+            try:
+                self.queue.put_nowait(
+                    WireRequest(data=packet, protocol="tcp", complete=self.complete)
+                )
+            except asyncio.QueueFull:
+                self.in_flight -= 1
+                logger.debug("Server queue full, closing TCP %s", self.addr)
+                self.request_close()
+                return
 
     async def run(self) -> None:
         self._writer_task = asyncio.create_task(self._writer_loop())
@@ -298,19 +435,66 @@ class _TCPConnection:
                     with contextlib.suppress(asyncio.CancelledError):
                         await self._writer_task
         except TimeoutError:
+            self._abort = True
             logger.debug("TCP %s connection timed out, closing", self.addr)
         finally:
+            graceful = not self.closed and not self._abort
             self.closed = True
             self._writer_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._writer_task
-            await _close_stream(self.writer)
+            await _close_stream(
+                self.writer,
+                timeout=min(self.close_timeout, self.connection_timeout),
+                abort=not graceful,
+            )
 
 
-async def _close_stream(writer: asyncio.StreamWriter) -> None:
-    writer.close()
-    with contextlib.suppress(OSError):
-        await writer.wait_closed()
+async def _close_stream(
+    writer: asyncio.StreamWriter,
+    *,
+    timeout: float = TCP_CLOSE_TIMEOUT,
+    abort: bool = False,
+) -> None:
+    if abort:
+        writer.transport.abort()
+    else:
+        writer.close()
+    try:
+        async with asyncio.timeout(timeout):
+            await writer.wait_closed()
+    except TimeoutError:
+        writer.transport.abort()
+        with contextlib.suppress(OSError, TimeoutError):
+            async with asyncio.timeout(timeout):
+                await writer.wait_closed()
+    except OSError:
+        pass
+
+
+class _TCPServer:
+    def __init__(
+        self,
+        server: asyncio.AbstractServer,
+        connections: set[_TCPConnection],
+        on_close: Callable[[], None],
+    ) -> None:
+        self._server = server
+        self._connections = connections
+        self._on_close = on_close
+
+    @property
+    def sockets(self) -> tuple[socket.socket, ...]:
+        return tuple(self._server.sockets)
+
+    def close(self) -> None:
+        self._on_close()
+        self._server.close()
+        for conn in list(self._connections):
+            conn.request_close(abort=True)
+
+    async def wait_closed(self) -> None:
+        await self._server.wait_closed()
 
 
 async def _start_tcp_server(
@@ -321,42 +505,56 @@ async def _start_tcp_server(
     max_msg_len: int = TCP_MAX_MSG_LEN,
     read_timeout: float = TCP_READ_TIMEOUT,
     connection_timeout: float = TCP_CONNECTION_TIMEOUT,
+    close_timeout: float = TCP_CLOSE_TIMEOUT,
     max_in_flight: int = TCP_MAX_IN_FLIGHT,
     max_connections: int = TCP_MAX_CONNECTIONS,
-) -> asyncio.AbstractServer:
+) -> _TCPServer:
     active_connections = 0
+    connections: set[_TCPConnection] = set()
+    closing = False
+
+    def mark_closing() -> None:
+        nonlocal closing
+        closing = True
 
     async def handle_tcp(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         nonlocal active_connections
+        if closing:
+            await _close_stream(writer, timeout=close_timeout, abort=True)
+            return
+
         addr = writer.get_extra_info("peername")
         if addr is None:
             logger.warning("TCP connection with no peername, closing")
-            await _close_stream(writer)
+            await _close_stream(writer, timeout=close_timeout, abort=True)
             return
 
         if active_connections >= max_connections:
             logger.warning("TCP connection limit reached (%d), closing %s", max_connections, addr)
-            await _close_stream(writer)
+            await _close_stream(writer, timeout=close_timeout, abort=True)
             return
 
         active_connections += 1
+        conn = _TCPConnection(
+            reader,
+            writer,
+            addr,
+            queue,
+            max_msg_len=max_msg_len,
+            read_timeout=read_timeout,
+            connection_timeout=connection_timeout,
+            close_timeout=close_timeout,
+            max_in_flight=max_in_flight,
+        )
+        connections.add(conn)
         try:
-            conn = _TCPConnection(
-                reader,
-                writer,
-                addr,
-                queue,
-                max_msg_len=max_msg_len,
-                read_timeout=read_timeout,
-                connection_timeout=connection_timeout,
-                max_in_flight=max_in_flight,
-            )
             await conn.run()
         finally:
+            connections.discard(conn)
             active_connections -= 1
 
-    server = await asyncio.start_server(handle_tcp, host, port)
-    if server.sockets:
-        bound_host, bound_port = server.sockets[0].getsockname()[:2]
+    server = await asyncio.start_server(handle_tcp, host or None, port)
+    for sock in server.sockets:
+        bound_host, bound_port = sock.getsockname()[:2]
         logger.info("Listening on TCP %s:%d", bound_host, bound_port)
-    return server
+    return _TCPServer(server, connections, mark_closing)

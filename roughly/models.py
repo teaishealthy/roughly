@@ -2,24 +2,28 @@ from __future__ import annotations
 
 import contextlib
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import pairwise
 from typing import TYPE_CHECKING, Literal
 
 from roughly import tags
 from roughly.errors import FormatError, PacketError
 from roughly.shared import (
-    GOOGLE_ROUGHTIME_SENTINEL,
+    ED25519_PUBLIC_KEY_SIZE,
+    MICROSECONDS_PER_SECOND,
     PACKET_SIZE,
     ROUGHTIM,
+    SUPPORTED_VERSIONS,
+    UINT32_MAX,
     UINT32_SIZE,
     VERSIONS_SUPPORTED,
     ProtocolProfile,
-    convert_mjd_to_unix,
     find_by_tag,
     get_by_tag,
     microseconds_to_seconds,
+    mjd_to_unix_microseconds,
     split_into_chunks,
+    unix_microseconds_to_mjd,
     unpack_uint32,
     unpack_uint32_list,
     unpack_uint64,
@@ -38,8 +42,6 @@ __all__ = (
     "SignedResponse",
     "Tag",
 )
-
-_PATH_HASH_SIZE = 32
 
 
 @dataclass
@@ -118,16 +120,15 @@ class Message:
 
     def zzzz(self) -> None:
         # fill the message with a ZZZZ tag to pad until 1024 bytes
-        current_size = len(self.to_bytes())
-        if current_size >= PACKET_SIZE:
+        if not self.tags:
+            raise FormatError("Message must contain at least one tag")
+        if self.size() >= PACKET_SIZE:
             return  # already at or above 1024 bytes
 
         zzzz_tag = Tag(tag=tags.ZZZZ, value=b"")
         self.tags.append(zzzz_tag)
 
-        current_size = Packet.header_size + self.size()
-
-        zlen = PACKET_SIZE - current_size
+        zlen = PACKET_SIZE - self.size()
         zzzz_tag.value = b"\x00" * zlen
 
     @classmethod
@@ -154,11 +155,6 @@ class Message:
         raw_tags: tuple[int, ...] = struct.unpack_from(f"<{num_pairs}I", data, offsets_end)
 
         values_data = data[tags_end:]
-        if len(values_data) % UINT32_SIZE != 0:
-            raise PacketError(
-                f"Tag values are not {UINT32_SIZE}-byte aligned (len={len(values_data)})"
-            )
-
         offsets = _validate_offsets(raw_offsets, len(values_data))
 
         for i in range(1, num_pairs):
@@ -201,26 +197,65 @@ class Packet:
         return data
 
     @classmethod
+    def parse_header(cls, header: bytes, *, max_msg_len: int | None = None) -> int:
+        """Validate a 12-byte Roughtime framing header and return the declared message length."""
+        magic, msg_len = struct.unpack("<QI", header)
+        if magic != cls.magic:
+            raise PacketError(f"Expected magic {cls.magic:#x}, got {magic:#x}")
+        if max_msg_len is not None and msg_len > max_msg_len:
+            raise PacketError(f"Declared message length {msg_len} exceeds maximum {max_msg_len}")
+        return msg_len
+
+    @classmethod
     def from_bytes(cls, data: bytes) -> Packet:
         if len(data) < cls.header_size:
             raise PacketError(f"Packet is too short to be a Roughtime packet (len={len(data)})")
 
-        magic, msg_len = struct.unpack("<QI", data[: cls.header_size])
-        if magic != cls.magic:
+        try:
+            msg_len = cls.parse_header(data[: cls.header_size])
+        except PacketError:
             # we might be interacting with Google Roughtime
             with contextlib.suppress(PacketError):
                 return cls(message=Message.from_bytes(data), framed=False)
+            raise
 
-            raise PacketError(f"Expected magic {cls.magic:#x}, got {magic:#x}")
-
-        if len(data) != 12 + msg_len:
+        if len(data) != cls.header_size + msg_len:
             raise PacketError(
                 f"Packet length {len(data)} does not match declared message length {msg_len}"
             )
 
-        msg_data = data[12 : 12 + msg_len]
-        message = Message.from_bytes(msg_data)
-        return cls(message=message)
+        return cls(message=Message.from_bytes(data[cls.header_size :]))
+
+
+def _resolve_us(seconds: int, stored_us: int | None, *, nonzero_floor: bool = False) -> int:
+    if stored_us is not None:
+        expected = (
+            (max(1, microseconds_to_seconds(stored_us)) if stored_us > 0 else 0)
+            if nonzero_floor
+            else microseconds_to_seconds(stored_us)
+        )
+        if expected == seconds:
+            return stored_us
+    return seconds * MICROSECONDS_PER_SECOND
+
+
+def _from_wire_time(raw: int, *, use_mjd: bool, in_us: bool) -> tuple[int, int]:
+    us = (
+        mjd_to_unix_microseconds(raw)
+        if use_mjd
+        else (raw if in_us else raw * MICROSECONDS_PER_SECOND)
+    )
+    return microseconds_to_seconds(us), us
+
+
+def _to_wire_time(
+    seconds: int, stored_us: int | None, profile: ProtocolProfile | None, *, in_us: bool
+) -> int:
+    if profile is None:
+        return seconds
+    if profile.use_mjd:
+        return unix_microseconds_to_mjd(_resolve_us(seconds, stored_us))
+    return _resolve_us(seconds, stored_us) if in_us else seconds
 
 
 @dataclass
@@ -230,45 +265,78 @@ class SignedResponse:
     version: int
     versions: tuple[int, ...]
     root: bytes
+    _midpoint_us: int | None = field(default=None, repr=False, compare=False)
+    _radius_us: int | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def midpoint_us(self) -> int:
+        return _resolve_us(self.midpoint, self._midpoint_us)
+
+    @property
+    def radius_us(self) -> int:
+        return _resolve_us(self.radius, self._radius_us, nonzero_floor=True)
 
     @classmethod
-    def from_bytes(cls, data: bytes, *, profile: ProtocolProfile) -> SignedResponse:
-        message = Message.from_bytes(data)
-        radius_tag = get_by_tag(message.tags, tags.RADI)
-        midpoint_tag = get_by_tag(message.tags, tags.MIDP)
+    def from_message(cls, message: Message, *, profile: ProtocolProfile) -> SignedResponse:
+        raw_radius = unpack_uint32(get_by_tag(message.tags, tags.RADI).value, what="RADI")
+        raw_midpoint = unpack_uint64(get_by_tag(message.tags, tags.MIDP).value, what="MIDP")
+        midpoint, midpoint_us = _from_wire_time(
+            raw_midpoint, use_mjd=profile.use_mjd, in_us=profile.midpoint_in_microseconds
+        )
+        if profile.use_mjd or profile.midpoint_in_microseconds:
+            radius_us = raw_radius
+            radius = max(1, microseconds_to_seconds(radius_us)) if radius_us > 0 else 0
+        else:
+            radius, radius_us = raw_radius, raw_radius * MICROSECONDS_PER_SECOND
+
         versions_tag = find_by_tag(message.tags, tags.VERS)
         version_tag = find_by_tag(message.tags, tags.VER)
-        root_tag = get_by_tag(message.tags, tags.ROOT)
-        radius = unpack_uint32(radius_tag.value, what="RADI")
-        midpoint = unpack_uint64(midpoint_tag.value, what="MIDP")
-
-        if profile.use_mjd:
-            midpoint = convert_mjd_to_unix(midpoint)
-            radius = max(1, microseconds_to_seconds(radius))
-
-        versions = unpack_uint32_list(versions_tag.value, what="VERS") if versions_tag else ()
-        version = unpack_uint32(version_tag.value, what="VER") if version_tag else 0
-        root = root_tag.value
-
         return cls(
             radius=radius,
             midpoint=midpoint,
-            versions=versions,
-            version=version,
-            root=root,
+            versions=unpack_uint32_list(versions_tag.value, what="VERS") if versions_tag else (),
+            version=unpack_uint32(version_tag.value, what="VER") if version_tag else 0,
+            root=get_by_tag(message.tags, tags.ROOT).value,
+            _midpoint_us=midpoint_us,
+            _radius_us=radius_us,
         )
 
-    def to_bytes(self) -> bytes:
+    @classmethod
+    def from_bytes(cls, data: bytes, *, profile: ProtocolProfile) -> SignedResponse:
+        return cls.from_message(Message.from_bytes(data), profile=profile)
+
+    def to_bytes(self, *, profile: ProtocolProfile | None = None) -> bytes:
+        midpoint = _to_wire_time(
+            self.midpoint,
+            self._midpoint_us,
+            profile,
+            in_us=bool(profile and profile.midpoint_in_microseconds),
+        )
+        radius = (
+            self.radius_us
+            if profile is not None and (profile.use_mjd or profile.midpoint_in_microseconds)
+            else self.radius
+        )
+        if not 0 <= radius <= UINT32_MAX:
+            raise FormatError(f"RADI {radius} does not fit uint32")
+
         message = Message(
             tags=[
-                Tag(tag=tags.RADI, value=struct.pack("<I", self.radius)),
-                Tag(tag=tags.MIDP, value=struct.pack("<Q", self.midpoint)),
+                Tag(tag=tags.RADI, value=struct.pack("<I", radius)),
+                Tag(tag=tags.MIDP, value=struct.pack("<Q", midpoint)),
                 Tag(tag=tags.ROOT, value=self.root),
             ]
         )
-        # GOOGLE_ROUGHTIME_SENTINEL is 128-bit and cannot be packed as u32;
-        # vroughtime clients also expect no VER/VERS tags in the signed response.
-        if self.version != GOOGLE_ROUGHTIME_SENTINEL:
+        # VER/VERS inside SREP were added in draft-12; older drafts and Google Roughtime omit them.
+        if profile is not None:
+            include_versions = profile.vers_tag_required
+        elif self.version == 0:
+            include_versions = False
+        elif self.version not in SUPPORTED_VERSIONS:
+            raise FormatError(f"Unsupported Roughtime version: {self.version:#x}")
+        else:
+            include_versions = ProtocolProfile.from_version(self.version).vers_tag_required
+        if include_versions:
             message.tags.append(Tag(tag=tags.VER, value=struct.pack("<I", self.version)))
             message.tags.append(
                 Tag(tag=tags.VERS, value=b"".join(struct.pack("<I", v) for v in self.versions))
@@ -283,35 +351,53 @@ class Delegation:
     public_key: bytes
     min_time: int
     max_time: int
+    _min_time_us: int | None = field(default=None, repr=False, compare=False)
+    _max_time_us: int | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def min_time_us(self) -> int:
+        return _resolve_us(self.min_time, self._min_time_us)
+
+    @property
+    def max_time_us(self) -> int:
+        return _resolve_us(self.max_time, self._max_time_us)
 
     @classmethod
     def from_bytes(cls, data: bytes, *, profile: ProtocolProfile) -> Delegation:
-        dele_message = Message.from_bytes(data)
-
-        pubk_tag = get_by_tag(dele_message.tags, tags.PUBK)
-        mint_tag = get_by_tag(dele_message.tags, tags.MINT)
-        maxt_tag = get_by_tag(dele_message.tags, tags.MAXT)
-
-        public_key = pubk_tag.value
-        min_time = unpack_uint64(mint_tag.value, what="MINT")
-        max_time = unpack_uint64(maxt_tag.value, what="MAXT")
-
-        if profile.use_mjd:
-            min_time = convert_mjd_to_unix(min_time)
-            max_time = convert_mjd_to_unix(max_time)
-
+        dele_tags = Message.from_bytes(data).tags
+        public_key = get_by_tag(dele_tags, tags.PUBK).value
+        if len(public_key) != ED25519_PUBLIC_KEY_SIZE:
+            raise PacketError(
+                f"Invalid PUBK size {len(public_key)}, expected {ED25519_PUBLIC_KEY_SIZE}"
+            )
+        min_time, min_time_us = _from_wire_time(
+            unpack_uint64(get_by_tag(dele_tags, tags.MINT).value, what="MINT"),
+            use_mjd=profile.use_mjd,
+            in_us=profile.cert_times_in_microseconds,
+        )
+        max_time, max_time_us = _from_wire_time(
+            unpack_uint64(get_by_tag(dele_tags, tags.MAXT).value, what="MAXT"),
+            use_mjd=profile.use_mjd,
+            in_us=profile.cert_times_in_microseconds,
+        )
         return cls(
             public_key=public_key,
             min_time=min_time,
             max_time=max_time,
+            _min_time_us=min_time_us,
+            _max_time_us=max_time_us,
         )
 
-    def to_bytes(self) -> bytes:
+    def to_bytes(self, *, profile: ProtocolProfile | None = None) -> bytes:
+        in_us = bool(profile and profile.cert_times_in_microseconds)
+        min_time = _to_wire_time(self.min_time, self._min_time_us, profile, in_us=in_us)
+        max_time = _to_wire_time(self.max_time, self._max_time_us, profile, in_us=in_us)
+
         message = Message(
             tags=[
                 Tag(tag=tags.PUBK, value=self.public_key),
-                Tag(tag=tags.MINT, value=struct.pack("<Q", self.min_time)),
-                Tag(tag=tags.MAXT, value=struct.pack("<Q", self.max_time)),
+                Tag(tag=tags.MINT, value=struct.pack("<Q", min_time)),
+                Tag(tag=tags.MAXT, value=struct.pack("<Q", max_time)),
             ]
         )
         message.tags.sort(key=lambda t: t.tag)
@@ -324,15 +410,22 @@ class Certificate:
     signature: bytes
 
     @classmethod
+    def _from_bytes_with_raw(
+        cls, data: bytes, *, profile: ProtocolProfile
+    ) -> tuple[Certificate, bytes]:
+        msg_tags = Message.from_bytes(data).tags
+        dele_raw = get_by_tag(msg_tags, tags.DELE).value
+        return (
+            cls(
+                delegation=Delegation.from_bytes(dele_raw, profile=profile),
+                signature=get_by_tag(msg_tags, tags.SIG).value,
+            ),
+            dele_raw,
+        )
+
+    @classmethod
     def from_bytes(cls, data: bytes, *, profile: ProtocolProfile) -> Certificate:
-        message = Message.from_bytes(data)
-        dele_tag = get_by_tag(message.tags, tags.DELE)
-        delegation = Delegation.from_bytes(dele_tag.value, profile=profile)
-
-        signature_tag = get_by_tag(message.tags, tags.SIG)
-        signature = signature_tag.value
-
-        return cls(delegation=delegation, signature=signature)
+        return cls._from_bytes_with_raw(data, profile=profile)[0]
 
     @classmethod
     def signed(
@@ -341,15 +434,16 @@ class Certificate:
         *,
         private_key: ed25519.Ed25519PrivateKey,
         context_string: bytes,
+        profile: ProtocolProfile | None = None,
     ) -> Certificate:
-        dele_bytes = delegation.to_bytes()
+        dele_bytes = delegation.to_bytes(profile=profile)
         signature = private_key.sign(context_string + dele_bytes)
         return cls(delegation=delegation, signature=signature)
 
-    def to_bytes(self) -> bytes:
+    def to_bytes(self, *, profile: ProtocolProfile | None = None) -> bytes:
         message = Message(
             tags=[
-                Tag(tag=tags.DELE, value=self.delegation.to_bytes()),
+                Tag(tag=tags.DELE, value=self.delegation.to_bytes(profile=profile)),
                 Tag(tag=tags.SIG, value=self.signature),
             ]
         )
@@ -384,7 +478,7 @@ class Response:
 
     def to_message(self, *, profile: ProtocolProfile) -> Message:
         """Serialize to a Roughtime message for sending."""
-        srep_raw = self.signed_response.to_bytes()
+        srep_raw = self.signed_response.to_bytes(profile=profile)
 
         resp = Message(
             tags=[
@@ -392,13 +486,15 @@ class Response:
                 Tag(tag=tags.NONC, value=self.nonce),
                 Tag(tag=tags.PATH, value=b"".join(self.path)),
                 Tag(tag=tags.SREP, value=srep_raw),
-                Tag(tag=tags.CERT, value=self.certificate.to_bytes()),
+                Tag(tag=tags.CERT, value=self.certificate.to_bytes(profile=profile)),
                 Tag(tag=tags.INDX, value=struct.pack("<I", self.index)),
             ]
         )
 
-        if profile.packet_framing:
-            resp.tags.append(Tag(tag=tags.TYPE, value=struct.pack("<I", tags.TYPE_RESPONSE)))
+        if profile.type_tag_required:
+            if self.type is None:
+                raise FormatError("Response TYPE is required for this version")
+            resp.tags.append(Tag(tag=tags.TYPE, value=struct.pack("<I", self.type)))
 
         if profile.ver_tag_in_response:
             resp.tags.append(Tag(tag=tags.VER, value=struct.pack("<I", profile.version)))
@@ -412,6 +508,7 @@ class Response:
         message: Message,
         *,
         profile: ProtocolProfile,
+        srep_message: Message | None = None,
     ) -> tuple[Response, bytes, bytes]:
         """Parse from a Roughtime message.
 
@@ -428,11 +525,14 @@ class Response:
 
             if type != tags.TYPE_RESPONSE:
                 raise PacketError(f"Expected TYPE_RESPONSE, got {type}")
+        elif profile.type_tag_required:
+            raise PacketError("TYPE tag missing in response")
 
         path = get_by_tag(message.tags, tags.PATH).value
-        hash_count, remainder = divmod(len(path), _PATH_HASH_SIZE)
-        if profile.check_merkle_proof_format and remainder:
-            raise PacketError(f"PATH length must be a multiple of {_PATH_HASH_SIZE} bytes")
+        hash_size = profile.hash_size
+        hash_count, remainder = divmod(len(path), hash_size)
+        if remainder:
+            raise PacketError(f"PATH length must be a multiple of {hash_size} bytes")
         max_path_hashes = profile.max_path_hashes
         if max_path_hashes is not None and hash_count > max_path_hashes:
             raise PacketError(f"PATH contains {hash_count} hashes (max {max_path_hashes})")
@@ -441,20 +541,21 @@ class Response:
         cert = get_by_tag(message.tags, tags.CERT)
         indx = get_by_tag(message.tags, tags.INDX)
 
-        # Extract raw DELE bytes from CERT for signature verification
-        cert_msg = Message.from_bytes(cert.value)
-        # get_by_tag, not always(): a CERT without DELE is malformed input,
-        # not a broken invariant.
-        dele = get_by_tag(cert_msg.tags, tags.DELE)
+        certificate, dele_raw = Certificate._from_bytes_with_raw(cert.value, profile=profile)
+        signed_response = (
+            SignedResponse.from_message(srep_message, profile=profile)
+            if srep_message is not None
+            else SignedResponse.from_bytes(srep.value, profile=profile)
+        )
 
         response = cls(
             signature=sig.value,
             nonce=nonc.value,
             type=type,
-            path=split_into_chunks(path, _PATH_HASH_SIZE),
-            signed_response=SignedResponse.from_bytes(srep.value, profile=profile),
-            certificate=Certificate.from_bytes(cert.value, profile=profile),
+            path=split_into_chunks(path, hash_size),
+            signed_response=signed_response,
+            certificate=certificate,
             index=unpack_uint32(indx.value, what="INDX"),
         )
 
-        return response, dele.value, srep.value
+        return response, dele_raw, srep.value

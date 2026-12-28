@@ -31,7 +31,9 @@ def _make_response_message(srv: server.Server, profile: ProtocolProfile = PROFIL
 def _verify_srep_signature(srv: server.Server, profile: ProtocolProfile, message: Message) -> None:
     srep = get_by_tag(message.tags, tags.SREP)
     sig = get_by_tag(message.tags, tags.SIG)
-    srv.certificates.delegated_key.public_key().verify(sig.value, profile.response_context + srep.value)
+    srv.certificates.delegated_key.public_key().verify(
+        sig.value, profile.response_context + srep.value
+    )
 
 
 def test_grease_add_undefined_tag_adds_one_tag() -> None:
@@ -100,7 +102,7 @@ def test_grease_message_falls_back_when_greaser_raises(
     srv = _make_server()
     msg = _make_response_message(srv)
 
-    def broken(srv: server.Server, profile: ProtocolProfile, message: Message) -> Message:
+    def broken(_srv: server.Server, _profile: ProtocolProfile, message: Message) -> Message:
         message.tags.append(Tag(tag=0xDEADBEEF, value=b"\x00\x00\x00\x00"))
         raise RuntimeError("intentional grease failure")
 
@@ -124,11 +126,11 @@ def test_grease_message_continues_after_one_greaser_fails() -> None:
 
     calls: list[str] = []
 
-    def broken(srv: server.Server, profile: ProtocolProfile, message: Message) -> Message:
+    def broken(_srv: server.Server, _profile: ProtocolProfile, _message: Message) -> Message:
         calls.append("broken")
         raise RuntimeError("boom")
 
-    def ok(srv: server.Server, profile: ProtocolProfile, message: Message) -> Message:
+    def ok(_srv: server.Server, _profile: ProtocolProfile, message: Message) -> Message:
         calls.append("ok")
         message.tags.append(Tag(tag=0xCAFEBABE, value=b"\x00\x00\x00\x00"))
         message.tags.sort(key=lambda t: t.tag)
@@ -137,7 +139,7 @@ def test_grease_message_continues_after_one_greaser_fails() -> None:
     with (
         patch.object(server, "GREASERS", [broken, ok]),
         patch.object(server.random, "randint", return_value=2),
-        patch.object(server.random, "sample", side_effect=lambda pop, k: list(pop)),
+        patch.object(server.random, "sample", side_effect=lambda pop, _k: list(pop)),
     ):
         greased = server.grease_message(srv, PROFILE_14, msg)
 
@@ -155,7 +157,9 @@ def test_handle_batch_uses_greased_message() -> None:
 
     sentinel_tag = 0xFEEDFACE
 
-    def sentinel_greaser(srv: server.Server, profile: ProtocolProfile, message: Message) -> Message:
+    def sentinel_greaser(
+        _srv: server.Server, _profile: ProtocolProfile, message: Message
+    ) -> Message:
         message.tags.append(Tag(tag=sentinel_tag, value=b"\x00\x00\x00\x00"))
         message.tags.sort(key=lambda t: t.tag)
         return message
@@ -163,7 +167,7 @@ def test_handle_batch_uses_greased_message() -> None:
     with (
         patch.object(server, "GREASERS", [sentinel_greaser]),
         patch.object(server.random, "randint", return_value=1),
-        patch.object(server.random, "sample", side_effect=lambda pop, k: list(pop)),
+        patch.object(server.random, "sample", side_effect=lambda pop, _k: list(pop)),
         # Force the unconditional grease branch (random.random() < 1.0 is always True,
         # but patch to be explicit).
         patch.object(server.random, "random", return_value=0.0),
@@ -184,7 +188,7 @@ def test_grease_disabled_by_default_in_handle_batch() -> None:
         versions=[DRAFT_14],
     )
 
-    def explode(srv: server.Server, profile: ProtocolProfile, message: Message) -> Message:
+    def explode(_srv: server.Server, _profile: ProtocolProfile, _message: Message) -> Message:
         raise AssertionError("grease_message should not be called when grease=False")
 
     with patch.object(server, "grease_message", explode):

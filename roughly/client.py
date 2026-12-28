@@ -4,7 +4,7 @@ import logging
 import os
 import struct
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING
 
 import cryptography.exceptions
 from cryptography.hazmat.primitives.asymmetric import ed25519
@@ -18,10 +18,8 @@ from roughly.models import (
     Tag,
 )
 from roughly.shared import (
-    GOOGLE_ROUGHTIME_SENTINEL,
+    GOOGLE_ROUGHTIME_VERSION,
     LAST_TOP_LEVEL_VER_VERSION,
-    MICROSECONDS_PER_SECOND,
-    RFC_VERSION,
     UINT32_MAX,
     VERSIONS_SUPPORTED,
     ProtocolProfile,
@@ -29,11 +27,10 @@ from roughly.shared import (
     format_versions,
     get_by_tag,
     is_draft_version,
-    mjd_to_unix_microseconds,
     partial_sha512,
     unpack_uint32,
     unpack_uint32_list,
-    unpack_uint64,
+    validate_ver_list,
     versions_strictly_increasing,
 )
 from roughly.transports import (
@@ -57,9 +54,6 @@ __all__ = (
     "send_request",
     "very_dangerously_send_request_and_do_not_verify",
 )
-
-
-T = TypeVar("T")
 
 
 logger = logging.getLogger(__name__)
@@ -99,8 +93,6 @@ async def very_dangerously_send_request_and_do_not_verify(
     """As should be clear from the function name, this function sends a Roughtime request
     but does NOT verify the response in any way. This is dangerous and should only be used
     if you REALLY know what you're doing."""  # noqa: D205 D209
-    if protocol not in ("udp", "tcp"):
-        raise ValueError(f"Unsupported transport protocol: {protocol!r}")
     versions = tuple(versions) if versions is not None else None
     payload = build_request(
         versions=versions,
@@ -136,17 +128,11 @@ def build_request(
     profiles = [
         ProtocolProfile.from_version(version)
         for version in offered
-        if version == RFC_VERSION or is_draft_version(version)
+        if version in VERSIONS_SUPPORTED
     ]
     if not profiles:
         raise FormatError("VER must contain at least one supported version")
-    for profile in profiles:
-        max_versions = profile.max_versions
-        if max_versions is not None and len(offered) > max_versions:
-            raise FormatError(f"VER contains {len(offered)} entries (max {max_versions})")
-    requires_sorted_versions = any(profile.sorted_versions for profile in profiles)
-    if requires_sorted_versions and not versions_strictly_increasing(offered):
-        raise FormatError("VER list must be strictly ascending and unique")
+    validate_ver_list(offered, profiles, error_cls=FormatError)
 
     ver = b"".join(struct.pack("<I", version) for version in offered)
 
@@ -173,42 +159,23 @@ def build_request(
 def offered_versions(packet: Packet) -> tuple[int, ...]:
     """The version space the client offered in its request."""
     if not packet.framed:
-        return (GOOGLE_ROUGHTIME_SENTINEL,)
-
-    ver = find_by_tag(packet.message.tags, tags.VER)
-    if ver is None:
-        raise PacketError("No VER tag found in request packet")
-    return unpack_uint32_list(ver.value, what="VER")
+        return (GOOGLE_ROUGHTIME_VERSION,)
+    return unpack_uint32_list(get_by_tag(packet.message.tags, tags.VER).value, what="VER")
 
 
-def _signed_version(message: Message) -> int | None:
-    """The version from SREP, which is covered by the response signature."""
-    srep = find_by_tag(message.tags, tags.SREP)
-    if srep is None:
-        raise PacketError("No SREP tag found in response packet")
-
-    ver = find_by_tag(Message.from_bytes(srep.value).tags, tags.VER)
-    if ver is None:
-        return None
-    return unpack_uint32(ver.value, what="SREP VER")
-
-
-def resolve_response_version(packet: Packet, *, offered: Sequence[int]) -> int:
-    """Determine the version of a response, from the packet structure outwards.
-
-    The version is taken from the signed SREP VER where present, and only otherwise from the
-    unsigned top-level VER, which bounds the version to what could have put it there. The
-    result must be one of the versions the client offered.
-    """
+def _resolve_response_version(
+    packet: Packet, *, offered: Sequence[int]
+) -> tuple[int, Message | None]:
+    srep_message: Message | None = None
     if not packet.framed:
-        version = GOOGLE_ROUGHTIME_SENTINEL
+        version = GOOGLE_ROUGHTIME_VERSION
     else:
-        signed_version = _signed_version(packet.message)
+        srep_message = Message.from_bytes(get_by_tag(packet.message.tags, tags.SREP).value)
+        srep_ver = find_by_tag(srep_message.tags, tags.VER)
+        signed_version = unpack_uint32(srep_ver.value, what="SREP VER") if srep_ver else None
 
         top_level = find_by_tag(packet.message.tags, tags.VER)
-        top_level_version = (
-            unpack_uint32(top_level.value, what="VER") if top_level is not None else None
-        )
+        top_level_version = unpack_uint32(top_level.value, what="VER") if top_level else None
 
         if signed_version is not None:
             if top_level_version is not None and top_level_version != signed_version:
@@ -232,12 +199,23 @@ def resolve_response_version(packet: Packet, *, offered: Sequence[int]) -> int:
             raise PacketError("Response declares no version")
 
     if version not in offered:
-        if version == GOOGLE_ROUGHTIME_SENTINEL:
+        if version == GOOGLE_ROUGHTIME_VERSION:
             raise PacketError("Response is unframed (Google Roughtime), which was not offered")
         raise PacketError(
             f"Response version {version:#x} not in request VER list: {format_versions(offered)}"
         )
 
+    return version, srep_message
+
+
+def resolve_response_version(packet: Packet, *, offered: Sequence[int]) -> int:
+    """Determine the version of a response, from the packet structure outwards.
+
+    The version is taken from the signed SREP VER where present, and only otherwise from the
+    unsigned top-level VER, which bounds the version to what could have put it there. The
+    result must be one of the versions the client offered.
+    """
+    version, _ = _resolve_response_version(packet, offered=offered)
     return version
 
 
@@ -274,10 +252,14 @@ class VerifiableResponse(Response):
         p = Packet.from_bytes(raw)
         request_packet = Packet.from_bytes(request)
 
-        version = resolve_response_version(p, offered=offered_versions(request_packet))
+        version, srep_message = _resolve_response_version(
+            p, offered=offered_versions(request_packet)
+        )
         profile = ProtocolProfile.from_version(version)
 
-        response, dele_raw, srep_raw = Response.from_message(p.message, profile=profile)
+        response, dele_raw, srep_raw = Response.from_message(
+            p.message, profile=profile, srep_message=srep_message
+        )
 
         verifiable = cls(
             signature=response.signature,
@@ -295,9 +277,6 @@ class VerifiableResponse(Response):
             _profile=profile,
             _version=version,
         )
-
-        if profile.type_tag_required and response.type is None:
-            raise PacketError("TYPE tag missing in response")
 
         nonc = get_by_tag(request_packet.message.tags, tags.NONC)
         if verifiable.nonce != nonc.value:
@@ -322,18 +301,16 @@ class VerifiableResponse(Response):
 
     def time_bounds_us(self) -> tuple[int, int]:
         """Return the signed time interval endpoints (lower, upper) in Unix microseconds."""
-        if self._profile.use_mjd:
-            # SignedResponse rounds draft-7 MJD values to whole seconds.
-            signed_tags = Message.from_bytes(self.srep_raw).tags
-            midpoint = mjd_to_unix_microseconds(
-                unpack_uint64(get_by_tag(signed_tags, tags.MIDP).value, what="MIDP"),
-            )
-            radius = unpack_uint32(get_by_tag(signed_tags, tags.RADI).value, what="RADI")
-        else:
-            scale = 1 if self._profile.midpoint_in_microseconds else MICROSECONDS_PER_SECOND
-            midpoint = self.signed_response.midpoint * scale
-            radius = self.signed_response.radius * scale
+        midpoint = self.signed_response.midpoint_us
+        radius = self.signed_response.radius_us
         return midpoint - radius, midpoint + radius
+
+    def _midpoint_within_delegation(self) -> bool:
+        return (
+            self.certificate.delegation.min_time_us
+            <= self.signed_response.midpoint_us
+            <= self.certificate.delegation.max_time_us
+        )
 
     def verify(self, long_term_public_key_bytes: bytes) -> bool:
         delegation_context_string = self._profile.delegation_context
@@ -381,10 +358,7 @@ class VerifiableResponse(Response):
             ) from e
 
         # The MIDP timestamp lies in the interval specified by the MINT and MAXT timestamps.
-        midp = self.signed_response.midpoint
-        if not (
-            self.certificate.delegation.min_time <= midp <= self.certificate.delegation.max_time
-        ):
+        if not self._midpoint_within_delegation():
             raise VerificationError(
                 "MIDP timestamp is outside of delegation bounds", reason="key-age"
             )

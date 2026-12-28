@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import base64
 import contextlib
 import hashlib
@@ -13,7 +12,7 @@ import pytest_asyncio
 
 from roughly import client, ecosystem, server
 from roughly.errors import RoughtimeError
-from roughly.shared import RFC_VERSION
+from roughly.shared import DRAFT_VERSION_ZERO, MICROSECONDS_PER_SECOND, RFC_VERSION
 from tests.helpers import run_tcp_server, run_udp_server
 
 if TYPE_CHECKING:
@@ -21,12 +20,14 @@ if TYPE_CHECKING:
 
 
 @contextlib.asynccontextmanager
-async def run_server() -> AsyncIterator[ecosystem.Server]:
-    config = server.Server.create()
+async def run_server(
+    versions: tuple[int, ...] | None = None,
+) -> AsyncIterator[ecosystem.Server]:
+    config = server.Server.create(versions=versions)
     async with run_udp_server(config) as (host, port):
         yield ecosystem.Server(
             name=f"localhost-{port}",
-            version=RFC_VERSION,
+            version=versions[0] if versions else RFC_VERSION,
             public_key_type="ed25519",
             public_key=server.public_key_bytes(config.long_term_key),
             addresses=[ecosystem.Address("udp", f"{host}:{port}")],
@@ -40,12 +41,43 @@ async def measurement_servers() -> AsyncGenerator[list[ecosystem.Server]]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("use_generator", [False, True])
-async def test_server_and_client(use_generator: bool) -> None:
-    async with run_server() as target:
-        host, port = target.addresses[0].address.split(":")
-        versions = (version for version in (RFC_VERSION,)) if use_generator else None
-        await client.send_request(host, int(port), target.public_key, versions=versions)
+@pytest.mark.parametrize(
+    ("version", "use_generator"),
+    [(None, False), (RFC_VERSION, True), (DRAFT_VERSION_ZERO | 7, False)],
+)
+async def test_server_and_client(version: int | None, *, use_generator: bool) -> None:
+    now = 1_800_000_000
+    draft_7, draft_12 = DRAFT_VERSION_ZERO | 7, DRAFT_VERSION_ZERO | 12
+    server_versions = (draft_7, draft_12) if version == draft_7 else None
+    with patch.object(server.Server, "get_time", return_value=now):
+        async with run_server(versions=server_versions) as target:
+            host, port = target.addresses[0].address.split(":")
+            versions = (
+                (v for v in (version,))
+                if use_generator and version is not None
+                else ((version,) if version is not None else None)
+            )
+            resp = await client.send_request(host, int(port), target.public_key, versions=versions)
+            if version == draft_7:
+                r12 = await client.send_request(
+                    host, int(port), target.public_key, versions=(draft_12,)
+                )
+                assert r12.signed_response.midpoint == now
+    assert (len(resp.nonce), resp.signed_response.midpoint, resp.signed_response.radius) == (
+        32,
+        now,
+        3,
+    )
+    assert (resp.certificate.delegation.min_time, resp.certificate.delegation.max_time) == (
+        now,
+        now + server.CERT_VALIDITY,
+    )
+    if version == draft_7:
+        assert resp.version == draft_7
+        assert resp.time_bounds_us() == (
+            (now - 3) * MICROSECONDS_PER_SECOND,
+            (now + 3) * MICROSECONDS_PER_SECOND,
+        )
 
 
 @pytest.mark.asyncio
@@ -240,3 +272,58 @@ def test_load_default_ecosystem() -> None:
     for srv in servers:
         assert len(srv.public_key) == ecosystem.ED25519_PUBLIC_KEY_SIZE
         assert srv.addresses
+
+
+def test_ecosystem_from_dict_does_not_mutate_and_validates_fields() -> None:
+    valid_key = base64.b64encode(b"\x11" * 32).decode("ascii")
+    entry: dict[str, Any] = {
+        "name": "example",
+        "version": "1",
+        "publicKeyType": "ed25519",
+        "publicKey": valid_key,
+        "addresses": [{"protocol": "udp", "address": "127.0.0.1:5319"}],
+    }
+    parsed = ecosystem.Server.from_dict(entry)
+    assert parsed.version == RFC_VERSION
+    assert entry["version"] == "1"  # Input dict not mutated.
+
+    with pytest.raises(ValueError, match="Unknown Roughtime version"):
+        ecosystem.Server.from_dict({**entry, "version": "Unknown-Version"})
+    with pytest.raises(ValueError, match="Unsupported Roughtime version"):
+        ecosystem.Server.from_dict({**entry, "version": 2})
+    with pytest.raises(ValueError, match="Unsupported public key type"):
+        ecosystem.Server.from_dict({**entry, "publicKeyType": "rsa"})
+    with pytest.raises(ValueError, match="Invalid server name"):
+        ecosystem.Server.from_dict({**entry, "name": "#missing-operator"})
+    with pytest.raises(ValueError, match="base64"):
+        ecosystem.Server.from_dict({**entry, "publicKey": "not!base64!"})
+    with pytest.raises(ValueError, match="length"):
+        ecosystem.Server.from_dict(
+            {**entry, "publicKey": base64.b64encode(b"\x11" * 16).decode("ascii")}
+        )
+
+
+@pytest.mark.asyncio
+async def test_query_server_parses_ipv6_and_skips_malformed_addresses() -> None:
+    target = ecosystem.Server(
+        name="ipv6-test",
+        version=RFC_VERSION,
+        public_key_type="ed25519",
+        public_key=b"\x11" * 32,
+        addresses=[
+            ecosystem.Address("udp", "2001:db8::1"),
+            ecosystem.Address("udp", "[::1]"),
+            ecosystem.Address("udp", "[2001:db8::1]:2002"),
+        ],
+    )
+    with patch.object(ecosystem, "send_request", return_value="ok") as send:
+        _, result = await ecosystem._query_server(target, timeout=1.0)
+    assert result == "ok"
+    send.assert_awaited_once_with(
+        "2001:db8::1",
+        2002,
+        target.public_key,
+        nonce=None,
+        versions=(RFC_VERSION,),
+        protocol="udp",
+    )

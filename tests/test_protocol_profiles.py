@@ -3,14 +3,20 @@ from dataclasses import replace
 import pytest
 
 from roughly import client, server, tags
-from roughly.errors import VerificationError
+from roughly.errors import FormatError, PacketError, VerificationError
 from roughly.models import Packet
 from roughly.shared import (
     DRAFT_VERSION_ZERO,
-    GOOGLE_ROUGHTIME_SENTINEL,
+    GOOGLE_ROUGHTIME_VERSION,
+    MICROSECONDS_PER_SECOND,
+    MJD_UNIX_EPOCH,
+    SECONDS_IN_A_DAY,
     ProtocolProfile,
     get_by_tag,
+    mjd_to_unix_microseconds,
     partial_sha512,
+    unix_microseconds_to_mjd,
+    unix_seconds_to_mjd,
 )
 from tests.helpers import wire_udp
 
@@ -39,7 +45,7 @@ def test_rfc_profile_preserves_wire_version_and_uses_rfc_contexts() -> None:
         (DRAFT_VERSION_ZERO | 11, b"RoughTime v1 delegation signature--\x00"),
         (DRAFT_VERSION_ZERO | 12, b"RoughTime v1 delegation signature\x00"),
         (DRAFT_VERSION_ZERO | 15, b"RoughTime v1 delegation signature\x00"),
-        (GOOGLE_ROUGHTIME_SENTINEL, b"RoughTime v1 delegation signature--\x00"),
+        (GOOGLE_ROUGHTIME_VERSION, b"RoughTime v1 delegation signature--\x00"),
     ],
 )
 def test_legacy_profiles_keep_signature_contexts(version: int, delegation_context: bytes) -> None:
@@ -75,3 +81,19 @@ def test_rfc_rejects_draft_signature_context(signature: str) -> None:
     verified = client.VerifiableResponse.from_packet(raw=packet.dump(), request=raw)
     with pytest.raises(VerificationError, match="signature invalid"):
         verified.verify(server.public_key_bytes(srv.long_term_key))
+
+
+@pytest.mark.parametrize(
+    "version", [0, 2, -1, DRAFT_VERSION_ZERO | 6, 0xC0000000, DRAFT_VERSION_ZERO | 0xABCD]
+)
+def test_from_version_rejects_unsupported_versions(version: int) -> None:
+    with pytest.raises(PacketError, match="Unsupported Roughtime version"):
+        ProtocolProfile.from_version(version)
+
+
+def test_mjd_conversion() -> None:
+    unix_us = 1_700_000_000 * MICROSECONDS_PER_SECOND + 750_000
+    assert mjd_to_unix_microseconds(unix_microseconds_to_mjd(unix_us)) == unix_us
+    assert unix_seconds_to_mjd(0) == MJD_UNIX_EPOCH << 40
+    with pytest.raises(FormatError, match="out of uint24 range"):
+        unix_seconds_to_mjd(-(MJD_UNIX_EPOCH + 1) * SECONDS_IN_A_DAY)

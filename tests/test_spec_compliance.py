@@ -7,16 +7,20 @@ import pytest
 
 from roughly import client, server, tags
 from roughly.errors import FormatError, PacketError, VerificationError
-from roughly.models import Message, Packet, Tag
+from roughly.models import Delegation, Message, Packet, Response, SignedResponse, Tag
 from roughly.shared import (
     DRAFT_VERSION_ZERO,
+    GOOGLE_ROUGHTIME_VERSION,
+    MICROSECONDS_PER_SECOND,
     PACKET_SIZE,
     RFC_VERSION,
     UINT32_MAX,
     VERSIONS_SUPPORTED,
     ProtocolProfile,
+    find_by_tag,
     get_by_tag,
     partial_sha512,
+    unix_microseconds_to_mjd,
 )
 from tests.helpers import wire_udp
 
@@ -25,6 +29,7 @@ DRAFT_14 = DRAFT_VERSION_ZERO | 14
 DRAFT_13 = DRAFT_VERSION_ZERO | 13
 DRAFT_12 = DRAFT_VERSION_ZERO | 12
 DRAFT_11 = DRAFT_VERSION_ZERO | 11
+DRAFT_10 = DRAFT_VERSION_ZERO | 10
 DRAFT_8 = DRAFT_VERSION_ZERO | 8
 DRAFT_7 = DRAFT_VERSION_ZERO | 7
 PROFILE_15 = ProtocolProfile.from_version(DRAFT_15)
@@ -36,6 +41,9 @@ def make_request(
     nonce: bytes | None = None,
     public_key: bytes | None = None,
 ) -> bytes:
+    if versions == (GOOGLE_ROUGHTIME_VERSION,):
+        nonc = os.urandom(64) if nonce is None else nonce
+        return Message([Tag(tags.NONC, nonc), Tag(tags.ZZZZ, bytes(PACKET_SIZE - 80))]).to_bytes()
     return client.build_request(versions=versions, nonce=nonce, public_key=public_key).dump()
 
 
@@ -97,6 +105,18 @@ def test_zero_length_values_are_allowed() -> None:
     decoded = Message.from_bytes(encoded)
     zzzz = get_by_tag(decoded.tags, tags.ZZZZ)
     assert zzzz.value == b""
+
+
+def test_final_tag_value_need_not_be_4_byte_aligned() -> None:
+    """§4.2 requires tag offsets to be multiples of 4, not the final tag's length."""
+    raw = (
+        struct.pack("<IIII", 2, 4, tags.TYPE, tags.ZZZZ)
+        + struct.pack("<I", tags.TYPE_REQUEST)
+        + b"\x01\x02\x03"
+    )
+    decoded = Message.from_bytes(raw)
+    assert get_by_tag(decoded.tags, tags.TYPE).value == struct.pack("<I", tags.TYPE_REQUEST)
+    assert get_by_tag(decoded.tags, tags.ZZZZ).value == b"\x01\x02\x03"
 
 
 def test_packet_header() -> None:
@@ -199,7 +219,15 @@ def test_server_drops_request_with_no_version_overlap() -> None:
     """
     srv = server.Server.create()
     bogus_version = DRAFT_VERSION_ZERO | 0xABCD
-    raw = make_request(versions=(bogus_version,))
+    msg = Message(
+        tags=[
+            Tag(tag=tags.VER, value=struct.pack("<I", bogus_version)),
+            Tag(tag=tags.NONC, value=os.urandom(32)),
+            Tag(tag=tags.TYPE, value=struct.pack("<I", tags.TYPE_REQUEST)),
+        ]
+    )
+    msg.prepare()
+    raw = Packet(message=msg).dump()
     assert srv.handle_batch((wire_udp(raw),)) == [server.DropAction.IGNORE]
 
 
@@ -346,21 +374,77 @@ def test_verify_rejects_invalid_signed_field(tag_id: int, value: bytes, reason: 
     assert_verification_error(srv, raw, packet.dump(), reason)
 
 
-def test_verify_rejects_tampered_merkle_path() -> None:
+@pytest.mark.parametrize(
+    ("field", "offset_us", "expected_reason"),
+    [
+        pytest.param("radi", 0, "radius", id="zero-radius"),
+        pytest.param("radi", 500_000, None, id="subsecond-radius"),
+        pytest.param("midp-after-maxt", 500_000, "key-age", id="midp-after-maxt"),
+        pytest.param("midp-before-mint", 500_000, "key-age", id="midp-before-mint"),
+    ],
+)
+def test_draft_7_subsecond_validation(
+    field: str, offset_us: int, expected_reason: str | None
+) -> None:
+    profile = ProtocolProfile.from_version(DRAFT_7)
+    srv = server.Server.create(versions=(DRAFT_7,))
+    raw = make_request(versions=(DRAFT_7,))
+    packet = Packet.from_bytes(roundtrip(srv, raw))
+    srep_tag = get_by_tag(packet.message.tags, tags.SREP)
+    srep = Message.from_bytes(srep_tag.value)
+    if field == "radi":
+        get_by_tag(srep.tags, tags.RADI).value = struct.pack("<I", offset_us)
+    elif field == "midp-after-maxt":
+        maxt = srv.certificates.expiry * MICROSECONDS_PER_SECOND
+        get_by_tag(srep.tags, tags.MIDP).value = struct.pack(
+            "<Q", unix_microseconds_to_mjd(maxt + offset_us)
+        )
+    else:
+        mint = srv.certificates.min_time * MICROSECONDS_PER_SECOND
+        maxt = srv.certificates.expiry * MICROSECONDS_PER_SECOND
+        cert = server.create_certificate(
+            srv.long_term_key,
+            srv.certificates.delegated_key,
+            unix_microseconds_to_mjd(mint + offset_us),
+            unix_microseconds_to_mjd(maxt),
+            profile.delegation_context,
+        )
+        get_by_tag(packet.message.tags, tags.CERT).value = cert.to_bytes()
+        get_by_tag(srep.tags, tags.MIDP).value = struct.pack("<Q", unix_microseconds_to_mjd(mint))
+    srep_tag.value = srep.to_bytes()
+    resign_srep(packet.message, srv, profile)
+    if expected_reason is None:
+        assert client.VerifiableResponse.from_packet(
+            raw=packet.dump(profile=profile), request=raw
+        ).verify(server.public_key_bytes(srv.long_term_key))
+    else:
+        assert_verification_error(srv, raw, packet.dump(profile=profile), expected_reason)
+
+
+@pytest.mark.parametrize("version", [DRAFT_15, GOOGLE_ROUGHTIME_VERSION])
+def test_verify_rejects_tampered_merkle_path(version: int) -> None:
     """§5.4: INDX+PATH must prove request leaf is under ROOT."""
+    profile = ProtocolProfile.from_version(version)
     srv = server.Server.create()
-    # Use a batch >1 so PATH is non-empty.
-    raws = [make_request(nonce=os.urandom(32)) for _ in range(2)]
+    # Use a batch >1 so PATH is non-empty (3 exercises odd padding too).
+    raws = [
+        make_request(versions=(version,), nonce=os.urandom(profile.nonce_size)) for _ in range(3)
+    ]
     responses = srv.handle_batch([wire_udp(r) for r in raws])
     assert all(isinstance(r, bytes) for r in responses)
 
     raw, response = raws[0], responses[0]
     assert isinstance(response, bytes)
+    parsed = client.VerifiableResponse.from_packet(raw=response, request=raw)
+    assert parsed.path
+    assert all(len(node) == profile.hash_size for node in parsed.path)
+    assert parsed.verify(server.public_key_bytes(srv.long_term_key))
+
     packet = Packet.from_bytes(response)
     path_tag = get_by_tag(packet.message.tags, tags.PATH)
     # Flip a byte in the sibling hash.
     path_tag.value = bytes([path_tag.value[0] ^ 0xFF]) + path_tag.value[1:]
-    tampered = remake_packet(packet.message)
+    tampered = remake_packet(packet.message, profile=profile)
 
     assert_verification_error(srv, raw, tampered, "merkle")
 
@@ -403,8 +487,10 @@ def test_from_packet_rejects_unrequested_response_version() -> None:
 def drop_srep_version(message: Message) -> None:
     srep = get_by_tag(message.tags, tags.SREP)
     srep_message = Message.from_bytes(srep.value)
-    srep_message.tags.remove(get_by_tag(srep_message.tags, tags.VER))
-    srep.value = srep_message.to_bytes()
+    ver_tag = find_by_tag(srep_message.tags, tags.VER)
+    if ver_tag is not None:
+        srep_message.tags.remove(ver_tag)
+        srep.value = srep_message.to_bytes()
 
 
 def set_top_level_version(message: Message, value: bytes | None) -> None:
@@ -424,12 +510,11 @@ def test_signed_srep_version_is_the_authority() -> None:
 def test_from_packet_rejects_top_level_ver_contradicting_srep() -> None:
     """The unsigned top-level VER must not disagree with the signed SREP VER."""
     srv = server.Server.create()
-    raw = make_request(versions=(DRAFT_11,))
+    raw = make_request(versions=(DRAFT_15,))
     packet = Packet.from_bytes(roundtrip(srv, raw))
-    # draft-11 responses carry VER in both places; only the signed one is trustworthy.
     set_top_level_version(packet.message, struct.pack("<I", DRAFT_14))
 
-    with pytest.raises(PacketError):
+    with pytest.raises(PacketError, match="contradicts the signed SREP VER"):
         client.VerifiableResponse.from_packet(raw=remake_packet(packet.message), request=raw)
 
 
@@ -438,7 +523,9 @@ def test_from_packet_falls_back_to_top_level_ver() -> None:
     srv = server.Server.create()
     raw = make_request(versions=(DRAFT_11,))
     packet = Packet.from_bytes(roundtrip(srv, raw))
-    drop_srep_version(packet.message)
+    srep = Message.from_bytes(get_by_tag(packet.message.tags, tags.SREP).value)
+    assert find_by_tag(srep.tags, tags.VER) is None
+    assert find_by_tag(srep.tags, tags.VERS) is None
 
     resp = client.VerifiableResponse.from_packet(raw=remake_packet(packet.message), request=raw)
     assert resp.version == DRAFT_11
@@ -555,33 +642,36 @@ def test_client_ignores_undefined_tags_in_response() -> None:
 
 
 def response_with_path_size(version: int, path_size: int) -> tuple[bytes, bytes]:
-    srv = server.Server.create(versions=(version,))
     profile = ProtocolProfile.from_version(version)
+    srv = server.Server.create(versions=(version,))
     raw = make_request(versions=(version,), nonce=bytes(profile.nonce_size))
     packet = Packet.from_bytes(roundtrip(srv, raw))
     get_by_tag(packet.message.tags, tags.PATH).value = bytes(path_size)
     return raw, remake_packet(packet.message, profile=profile)
 
 
-@pytest.mark.parametrize("version", VERSIONS_SUPPORTED)
+@pytest.mark.parametrize("version", [*VERSIONS_SUPPORTED, GOOGLE_ROUGHTIME_VERSION])
 def test_parse_rejects_partial_path_hash(version: int) -> None:
-    request, response = response_with_path_size(version, 36)
+    profile = ProtocolProfile.from_version(version)
+    path_size = 32 if version == GOOGLE_ROUGHTIME_VERSION else 36
+    request, response = response_with_path_size(version, path_size)
 
-    with pytest.raises(PacketError, match="PATH length must be a multiple of 32 bytes"):
+    with pytest.raises(
+        PacketError, match=f"PATH length must be a multiple of {profile.hash_size} bytes"
+    ):
         client.VerifiableResponse.from_packet(raw=response, request=request)
 
 
 @pytest.mark.parametrize("hash_count", [32, 33])
 @pytest.mark.parametrize(
-    ("version", "capped"),
-    [(DRAFT_7, True), (DRAFT_8, False), (DRAFT_11, False), (DRAFT_12, True), (RFC_VERSION, True)],
+    "version",
+    [DRAFT_7, DRAFT_8, DRAFT_11, DRAFT_12, RFC_VERSION, GOOGLE_ROUGHTIME_VERSION],
 )
-def test_parse_applies_profile_path_hash_limit(
-    hash_count: int, version: int, *, capped: bool
-) -> None:
-    request, response = response_with_path_size(version, hash_count * 32)
+def test_parse_applies_profile_path_hash_limit(hash_count: int, version: int) -> None:
+    profile = ProtocolProfile.from_version(version)
+    request, response = response_with_path_size(version, hash_count * profile.hash_size)
 
-    if capped and hash_count > 32:
+    if hash_count > 32:
         with pytest.raises(PacketError, match=r"PATH contains 33 hashes \(max 32\)"):
             client.VerifiableResponse.from_packet(raw=response, request=request)
     else:
@@ -589,18 +679,155 @@ def test_parse_applies_profile_path_hash_limit(
         assert len(parsed.path) == hash_count
 
 
-@pytest.mark.parametrize("radius", [-1, 0, UINT32_MAX + 1])
+@pytest.mark.parametrize(
+    ("version", "expect_type", "expect_srep_ver"),
+    [
+        (DRAFT_7, False, False),
+        (DRAFT_11, False, False),
+        (DRAFT_12, False, True),
+        (DRAFT_13, False, True),
+        (DRAFT_14, True, True),
+        (RFC_VERSION, True, True),
+    ],
+)
+def test_response_wire_tags_match_draft_version(
+    version: int, *, expect_type: bool, expect_srep_ver: bool
+) -> None:
+    profile = ProtocolProfile.from_version(version)
+    srv = server.Server.create(versions=(version,))
+    raw = make_request(versions=(version,))
+    response = roundtrip(srv, raw)
+    packet = Packet.from_bytes(response)
+
+    top_tags = {tag.tag for tag in packet.message.tags}
+    assert (tags.TYPE in top_tags) is expect_type
+    assert (tags.VER in top_tags) is (not expect_srep_ver)
+
+    srep_raw = get_by_tag(packet.message.tags, tags.SREP).value
+    srep_tags = {tag.tag for tag in Message.from_bytes(srep_raw).tags}
+    assert (tags.VER in srep_tags) is expect_srep_ver
+    assert (tags.VERS in srep_tags) is expect_srep_ver
+
+    # Round-tripping SREP preserves tag presence without injecting bogus VER=0/VERS=b"".
+    roundtripped = SignedResponse.from_bytes(srep_raw, profile=profile).to_bytes(profile=profile)
+    roundtripped_tags = {tag.tag for tag in Message.from_bytes(roundtripped).tags}
+    assert roundtripped_tags == srep_tags
+    if not expect_srep_ver:
+        no_profile = SignedResponse.from_bytes(srep_raw, profile=profile).to_bytes()
+        assert {tag.tag for tag in Message.from_bytes(no_profile).tags} == srep_tags
+
+    assert client.VerifiableResponse.from_packet(raw=response, request=raw).verify(
+        server.public_key_bytes(srv.long_term_key)
+    )
+
+
+def test_response_from_message_enforces_type_tag_required() -> None:
+    profile = ProtocolProfile.from_version(RFC_VERSION)
+    srv = server.Server.create(versions=(RFC_VERSION,))
+    raw = make_request(versions=(RFC_VERSION,))
+    packet = Packet.from_bytes(roundtrip(srv, raw))
+    parsed, _, _ = Response.from_message(packet.message, profile=profile)
+    parsed.type = None
+    with pytest.raises(FormatError, match="Response TYPE is required"):
+        parsed.to_message(profile=profile)
+
+    packet.message.tags = [t for t in packet.message.tags if t.tag != tags.TYPE]
+    with pytest.raises(PacketError, match="TYPE tag missing"):
+        Response.from_message(packet.message, profile=profile)
+
+
+def test_delegation_rejects_invalid_pubk_length() -> None:
+    profile = ProtocolProfile.from_version(RFC_VERSION)
+    bad_dele = Message(
+        tags=[
+            Tag(tag=tags.PUBK, value=b"\x01" * 16),
+            Tag(tag=tags.MINT, value=struct.pack("<Q", 100)),
+            Tag(tag=tags.MAXT, value=struct.pack("<Q", 200)),
+        ]
+    )
+    bad_dele.tags.sort(key=lambda t: t.tag)
+
+    with pytest.raises(PacketError, match="Invalid PUBK size 16, expected 32"):
+        Delegation.from_bytes(bad_dele.to_bytes(), profile=profile)
+
+    # Even when signed with the server's real long-term key, parse fails with PacketError
+    # rather than crashing verify() with an unhandled ValueError.
+    srv = server.Server.create(versions=(RFC_VERSION,))
+    raw = make_request(versions=(RFC_VERSION,))
+    packet = Packet.from_bytes(roundtrip(srv, raw))
+    bad_dele_bytes = bad_dele.to_bytes()
+    bad_cert = Message(
+        tags=[
+            Tag(tag=tags.DELE, value=bad_dele_bytes),
+            Tag(
+                tag=tags.SIG,
+                value=srv.long_term_key.sign(profile.delegation_context + bad_dele_bytes),
+            ),
+        ]
+    )
+    bad_cert.tags.sort(key=lambda t: t.tag)
+    get_by_tag(packet.message.tags, tags.CERT).value = bad_cert.to_bytes()
+
+    with pytest.raises(PacketError, match="Invalid PUBK size 16, expected 32"):
+        client.VerifiableResponse.from_packet(raw=remake_packet(packet.message), request=raw)
+
+
+def test_draft_10_11_ver_requires_uniqueness_without_sorting() -> None:
+    srv = server.Server.create(versions=(DRAFT_10, DRAFT_11))
+    # Unsorted but unique is allowed for draft-10..11.
+    unsorted_raw = make_request(versions=(DRAFT_11, DRAFT_10))
+    resp = client.VerifiableResponse.from_packet(
+        raw=roundtrip(srv, unsorted_raw), request=unsorted_raw
+    )
+    assert resp.version == DRAFT_11
+    assert resp.verify(server.public_key_bytes(srv.long_term_key))
+
+    # Duplicates are rejected by both client builder and server validator.
+    with pytest.raises(FormatError, match="duplicate"):
+        client.build_request(versions=(DRAFT_11, DRAFT_11))
+
+    message = Packet.from_bytes(unsorted_raw).message
+    get_by_tag(message.tags, tags.VER).value = struct.pack("<II", DRAFT_11, DRAFT_11)
+    assert srv.handle_batch((wire_udp(remake_packet(message)),)) == [server.DropAction.CLOSE]
+
+
+@pytest.mark.parametrize("radius", [-1, 0, 5000, UINT32_MAX + 1])
 def test_server_rejects_invalid_radius_configuration(radius: int) -> None:
     with pytest.raises(FormatError, match="RADI"):
         server.Server.create(radius=radius)
 
 
 @pytest.mark.parametrize(
-    "versions", [(), (UINT32_MAX + 1,), (RFC_VERSION, *range(DRAFT_15, DRAFT_15 + 32))]
+    "versions",
+    [
+        (),
+        (2,),
+        (DRAFT_VERSION_ZERO | 6,),
+        (DRAFT_VERSION_ZERO | 99,),
+        (UINT32_MAX + 1,),
+        (RFC_VERSION, *range(DRAFT_15, DRAFT_15 + 32)),
+    ],
 )
 def test_server_rejects_invalid_vers_configuration(versions: tuple[int, ...]) -> None:
     with pytest.raises(FormatError, match="VERS"):
         server.Server.create(versions=versions)
+
+
+def test_google_response_normalizes_seconds_and_preserves_microseconds() -> None:
+    profile = ProtocolProfile.from_version(GOOGLE_ROUGHTIME_VERSION)
+    srv = server.Server.create(versions=(GOOGLE_ROUGHTIME_VERSION,), radius=3)
+    req = make_request(versions=(GOOGLE_ROUGHTIME_VERSION,))
+    resp = client.VerifiableResponse.from_packet(raw=roundtrip(srv, req), request=req)
+    assert resp.verify(server.public_key_bytes(srv.long_term_key))
+    assert resp.signed_response.radius == 3
+    assert resp.signed_response.midpoint == resp.certificate.delegation.min_time
+    assert resp.time_bounds_us() == (
+        (resp.signed_response.midpoint - 3) * MICROSECONDS_PER_SECOND,
+        (resp.signed_response.midpoint + 3) * MICROSECONDS_PER_SECOND,
+    )
+    # Round-tripping Google SignedResponse and Delegation with profile reproduces signed bytes.
+    assert resp.signed_response.to_bytes(profile=profile) == resp.srep_raw
+    assert resp.certificate.delegation.to_bytes(profile=profile) == resp.dele_raw
 
 
 def test_server_emits_canonical_vers_list() -> None:

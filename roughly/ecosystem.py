@@ -10,15 +10,20 @@ from dataclasses import dataclass
 from importlib import resources
 from random import SystemRandom
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict, cast
+from urllib.parse import urlsplit
 
 from roughly.client import VerifiableResponse, send_request
-from roughly.errors import VerificationError
+from roughly.errors import RoughtimeError, VerificationError
 from roughly.shared import (
     DRAFT_VERSION_ZERO,
+    ED25519_PUBLIC_KEY_SIZE,
+    GOOGLE_ROUGHTIME_VERSION,
     RFC_VERSION,
-    RoughtimeError,
+    SUPPORTED_VERSIONS,
+    decode_ed25519_key,
     partial_sha512,
 )
+from roughly.transports import validate_protocol
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable, Mapping, Sequence
@@ -29,7 +34,7 @@ if TYPE_CHECKING:
 # Because Cloudflare's ecosystem file uses version strings instead of integers
 VERSION_LOOKUP: dict[str, int] = {
     "IETF-Roughtime": DRAFT_VERSION_ZERO | 7,
-    "Google-Roughtime": 3000600613,
+    "Google-Roughtime": GOOGLE_ROUGHTIME_VERSION,
     "1": RFC_VERSION,
 }
 
@@ -37,7 +42,6 @@ logger = logging.getLogger(__name__)
 
 MIN_SERVERS = 3
 RAND_SIZE = 32
-ED25519_PUBLIC_KEY_SIZE = 32
 
 
 class BadReport(RoughtimeError):  # noqa: N818
@@ -53,14 +57,6 @@ class MalfeasanceResponse(TypedDict):
 
 class MalfeasanceReport(TypedDict):
     responses: list[MalfeasanceResponse]
-
-
-def _parse_protocol(value: object, *, server_name: str) -> Protocol:
-    if value == "udp":
-        return "udp"
-    if value == "tcp":
-        return "tcp"
-    raise ValueError(f"Unsupported address protocol {value!r} for {server_name!r}")
 
 
 @dataclass
@@ -79,17 +75,29 @@ class Server:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Server:
-        if isinstance(data["version"], str):
-            data["version"] = VERSION_LOOKUP.get(data["version"], 0)
+        name = data["name"]
+        operator_name(name)
+
+        version = data["version"]
+        if isinstance(version, str):
+            if version not in VERSION_LOOKUP:
+                raise ValueError(f"Unknown Roughtime version {version!r} for {name!r}")
+            version = VERSION_LOOKUP[version]
+        elif isinstance(version, bool) or version not in SUPPORTED_VERSIONS:
+            raise ValueError(f"Unsupported Roughtime version {version!r} for {name!r}")
+
+        public_key_type = data["publicKeyType"]
+        if public_key_type != "ed25519":
+            raise ValueError(f"Unsupported public key type {public_key_type!r} for {name!r}")
 
         return cls(
-            name=data["name"],
-            version=data["version"],
-            public_key_type=data["publicKeyType"],
-            public_key=base64.b64decode(data["publicKey"]),
+            name=name,
+            version=version,
+            public_key_type=public_key_type,
+            public_key=decode_ed25519_key(data["publicKey"], what=f"public key for {name!r}"),
             addresses=[
                 Address(
-                    protocol=_parse_protocol(addr["protocol"], server_name=data["name"]),
+                    protocol=validate_protocol(addr["protocol"], what="address protocol"),
                     address=addr["address"],
                 )
                 for addr in data["addresses"]
@@ -101,7 +109,7 @@ class Server:
             "name": self.name,
             "version": self.version,
             "publicKeyType": self.public_key_type,
-            "publicKey": self.public_key.hex(),
+            "publicKey": base64.b64encode(self.public_key).decode("utf-8"),
             "addresses": [
                 {
                     "protocol": addr.protocol,
@@ -183,18 +191,21 @@ async def _query_server(
 
     for addr in ordered_addresses:
         try:
-            host, port_str = addr.address.rsplit(":", 1)
+            parsed = urlsplit(f"//{addr.address}")
+            if not parsed.hostname or not parsed.port:
+                logger.debug("Skipping invalid address %r for server %s", addr.address, server.name)
+                continue
             async with asyncio.timeout(timeout):
                 response = await send_request(
-                    host.removeprefix("[").removesuffix("]"),
-                    int(port_str),
+                    parsed.hostname,
+                    parsed.port,
                     server.public_key,
                     nonce=nonce,
                     versions=(server.version,),
                     protocol=addr.protocol,
                 )
                 return server, response
-        except (OSError, RoughtimeError, ValueError, OverflowError):
+        except (OSError, RoughtimeError, ValueError):
             logger.exception("Failed to query server %s at address %s", server.name, addr.address)
 
     return server, None
@@ -340,10 +351,7 @@ def _verify_report_entry(entry: object, previous: VerifiableResponse | None) -> 
         raw=_decode_report_field(fields, "response"),
         request=_decode_report_field(fields, "request"),
     )
-    try:
-        response.verify(public_key)
-    except VerificationError as exc:
-        raise BadReport(f"Verification failed in malfeasance report: {exc}") from exc
+    response.verify(public_key)
 
     if previous is not None and response.nonce != partial_sha512(previous.raw + rand):
         raise BadReport("Invalid nonce chaining in malfeasance report")
@@ -363,7 +371,11 @@ def verify_malfeasance_report(report: object) -> list[VerifiedResponse]:
     for index, entry in enumerate(cast("Sequence[object]", entries), start=1):
         try:
             public_key, response = _verify_report_entry(entry, previous)
-        except (RoughtimeError, ValueError) as exc:
+        except VerificationError as exc:
+            raise BadReport(
+                f"Response {index}: Verification failed in malfeasance report: {exc}"
+            ) from exc
+        except RoughtimeError as exc:
             raise BadReport(f"Response {index}: {exc}") from exc
         responses.append((public_key, response))
         previous = response

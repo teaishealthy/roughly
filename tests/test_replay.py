@@ -96,12 +96,11 @@ def test_replay_server(packet: PacketEntry) -> None:
 
     req = roughly.server.Request.from_bytes(wire)
     assert req is not None, "Captured request missing mandatory tag"
-    version = roughly.server.select_version(
-        req.versions, frozenset(roughly.server.CLIENT_VERSIONS_SUPPORTED)
-    )
+    version = roughly.server.select_version(req.versions, frozenset(server.versions))
     assert version is not None, "No compatible version found"
+    profile = roughly.server.ProtocolProfile.from_version(version)
     try:
-        valid = req.validate(roughly.server.ProtocolProfile.from_version(version))
+        valid = req.validate(profile)
     except roughly.errors.PacketError as e:
         pytest.skip(f"Captured request from {packet['other']} is non-spec-compliant: {e}")
     if not valid:
@@ -116,7 +115,7 @@ def test_replay_server(packet: PacketEntry) -> None:
     # and the client supports draft-7 to draft-15
     # so we should be able to parse all responses except Google Roughtime
     # this test is slightly out of scope but it's a good sanity check
-    if version != roughly.server.GOOGLE_ROUGHTIME_SENTINEL:
+    if version != roughly.server.GOOGLE_ROUGHTIME_VERSION:
         resp = roughly.client.VerifiableResponse.from_packet(
             raw=responses[0], request=packet["request"]
         )
@@ -125,9 +124,10 @@ def test_replay_server(packet: PacketEntry) -> None:
     original_packet = roughly.models.Packet.from_bytes(packet["response"])
     response_packet = roughly.models.Packet.from_bytes(responses[0])
 
-    assert get_tags(original_packet.message) <= get_tags(response_packet.message), (
-        "Missing top-level tags"
-    )
+    expected_top = get_tags(original_packet.message)
+    if not profile.type_tag_required:
+        expected_top.discard(roughly.tags.TYPE)
+    assert expected_top <= get_tags(response_packet.message), "Missing top-level tags"
 
     for path, tag_id in NESTED_TAGS:
         original_parent = get_nested_message(original_packet.message, path)
@@ -138,4 +138,7 @@ def test_replay_server(packet: PacketEntry) -> None:
 
         tag_name = tag_id.to_bytes(4, "little").decode("ascii", errors="replace")
 
-        assert get_tags(original_nested) <= get_tags(generated_nested), f"Missing {tag_name} tags"
+        expected_nested = get_tags(original_nested)
+        if tag_id == roughly.tags.SREP and not profile.vers_tag_required:
+            expected_nested -= {roughly.tags.VER, roughly.tags.VERS}
+        assert expected_nested <= get_tags(generated_nested), f"Missing {tag_name} tags"

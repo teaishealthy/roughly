@@ -15,7 +15,6 @@ from roughly.models import Packet, Response, SignedResponse
 from roughly.shared import (
     DRAFT_VERSION_ZERO,
     MICROSECONDS_PER_SECOND,
-    MJD_UNIX_EPOCH,
     RFC_VERSION,
     SECONDS_IN_A_DAY,
     ProtocolProfile,
@@ -75,6 +74,7 @@ def _report(
         nonce = partial_sha512(previous + rand) if previous is not None else rand
         request = client.build_request((RFC_VERSION,), key, nonce).dump()
         with patch.object(server.Server, "get_time", return_value=start + offset):
+
             async def noop(result: bytes | server.DropAction) -> None:
                 del result
 
@@ -230,7 +230,7 @@ def test_impeach_least_operators_can_select_an_unlabeled_key(
     assert detailed.exit_code == 0, detailed.output
     assert detailed.stdout == (
         f'IMPEACH ["a"]\nCandidates:\n  {{a ({_key(signers["A"])})}}\n'
-        f'  {{c ({_key(signers["C"])}), org ({_key(signers["B"])})}}\n'
+        f"  {{c ({_key(signers['C'])}), org ({_key(signers['B'])})}}\n"
     )
 
     _write_ecosystem(signers, {"org": "A", "org#b": "B", "c": "C"})
@@ -301,30 +301,33 @@ def test_impeach_rejects_invalid_report_shape(runner: CliRunner) -> None:
 def test_exact_draft_7_signed_bounds() -> None:
     version = DRAFT_VERSION_ZERO | 7
     profile = ProtocolProfile.from_version(version)
-    signer = server.Server.create(versions=(version,), radius=250_000)
+    signer = server.Server.create(versions=(version,), radius=1)
     key = server.public_key_bytes(signer.long_term_key)
     nonce = os.urandom(profile.nonce_size)
     request = client.build_request((version,), key, nonce).dump(profile=profile)
     now = server.Server.get_time() + 10
-    unix_days, seconds = divmod(now, SECONDS_IN_A_DAY)
-    mjd_day = unix_days + MJD_UNIX_EPOCH
+    unix_days, _ = divmod(now, SECONDS_IN_A_DAY)
+    day_start = unix_days * SECONDS_IN_A_DAY
     signed = SignedResponse(
-        midpoint=(mjd_day << 40) + seconds * MICROSECONDS_PER_SECOND + 750_000,
-        radius=250_000,
+        midpoint=now,
+        radius=1,
         root=profile.hasher(b"\x00" + nonce),
         version=version,
         versions=(version,),
+        _midpoint_us=now * MICROSECONDS_PER_SECOND + 750_000,
+        _radius_us=250_000,
     )
     delegated_key = signer.certificates.delegated_key
     cert = server.create_certificate(
         signer.long_term_key,
         delegated_key,
-        mjd_day << 40,
-        (mjd_day + 1) << 40,
+        day_start,
+        day_start + SECONDS_IN_A_DAY,
         profile.delegation_context,
+        profile=profile,
     )
     message = Response(
-        signature=delegated_key.sign(profile.response_context + signed.to_bytes()),
+        signature=delegated_key.sign(profile.response_context + signed.to_bytes(profile=profile)),
         nonce=nonce,
         type=tags.TYPE_RESPONSE,
         path=[],
@@ -372,4 +375,14 @@ def test_solver_matches_brute_force_for_small_graphs() -> None:
 def test_minimum_verdict_with_many_independent_ties() -> None:
     groups = ((f"{index}-A", f"{index}-B", f"{index}-C") for index in range(20))
     pairs = {pair for group in groups for pair in combinations(group, 2)}
-    assert not impeachment.decide("least-keys", pairs, show_candidates=False).targets
+    verdict = impeachment.decide("least-keys", pairs, show_candidates=False)
+    assert not verdict.targets
+    assert verdict.unresolved == len(pairs)
+
+
+def test_decide_unresolved_consistent_regardless_of_show_candidates() -> None:
+    pairs = {("A", "B")}
+    without = impeachment.decide("least-keys", pairs, show_candidates=False)
+    with_candidates = impeachment.decide("least-keys", pairs, show_candidates=True)
+    assert without.targets == with_candidates.targets == frozenset()
+    assert without.unresolved == with_candidates.unresolved == 1

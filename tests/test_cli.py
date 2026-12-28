@@ -5,7 +5,9 @@ import base64
 import contextlib
 import json
 import logging
+import os
 import socket
+import stat
 import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -153,8 +155,9 @@ def test_query_time_only(runner: CliRunner, server_port: int) -> None:
 
 def test_query_missing_key_errors(runner: CliRunner) -> None:
     result = runner.invoke(roughly.cli.cli, ["query", "127.0.0.1", "2002"])
-    assert result.exit_code == 0
-    assert "Public key is required" in result.output
+    assert result.exit_code == 2
+    assert result.stdout == ""
+    assert "Public key is required" in result.stderr
 
 
 def test_query_disable_verification(runner: CliRunner, server_port: int) -> None:
@@ -188,8 +191,9 @@ def test_query_timeout(runner: CliRunner) -> None:
             ],
         )
 
-    assert result.exit_code == 0
-    assert "timed out" in result.output
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert "timed out" in result.stderr
 
 
 def test_query_verification_error_explained(runner: CliRunner) -> None:
@@ -204,10 +208,11 @@ def test_query_verification_error_explained(runner: CliRunner) -> None:
             ["query", "127.0.0.1", "2002", ROUGHLY_PUBLIC_KEY_B64],
         )
 
-    assert result.exit_code == 0
-    assert "rejected during verification" in result.output
-    assert "signature-response" in result.output
-    assert roughly.cli.REASON_EXPLANATIONS["signature-response"] in result.output
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert "rejected during verification" in result.stderr
+    assert "signature-response" in result.stderr
+    assert roughly.cli.REASON_EXPLANATIONS["signature-response"] in result.stderr
 
 
 def test_query_roughtime_error(runner: CliRunner) -> None:
@@ -220,8 +225,9 @@ def test_query_roughtime_error(runner: CliRunner) -> None:
             ["query", "127.0.0.1", "2002", ROUGHLY_PUBLIC_KEY_B64],
         )
 
-    assert result.exit_code == 0
-    assert "Roughtime protocol error" in result.output
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert "Roughtime protocol error" in result.stderr
 
 
 def test_keygen_writes_env(runner: CliRunner) -> None:
@@ -230,10 +236,24 @@ def test_keygen_writes_env(runner: CliRunner) -> None:
         assert result.exit_code == 0, result.output
         assert "Public key" in result.output
 
-        env = Path(".env").read_text(encoding="utf-8")
+        env_path = Path(".env")
+        if os.name == "posix":
+            assert stat.S_IMODE(env_path.stat().st_mode) == 0o600
+        env = env_path.read_text(encoding="utf-8")
         assert env.startswith("ROUGHLY_PRIVATE_KEY=")
         private_b64 = env.split("=", 1)[1].strip()
         assert len(base64.b64decode(private_b64)) == 32
+
+
+def test_keygen_refuses_symlink(runner: CliRunner) -> None:
+    with runner.isolated_filesystem():
+        target = Path("other.txt")
+        target.write_text("keep\n", encoding="utf-8")
+        Path(".env").symlink_to(target)
+        result = runner.invoke(roughly.cli.cli, ["keygen"], input="y\n")
+        assert result.exit_code != 0
+        assert "symlink" in result.output
+        assert target.read_text(encoding="utf-8") == "keep\n"
 
 
 def test_keygen_refuses_overwrite(runner: CliRunner) -> None:
@@ -247,10 +267,15 @@ def test_keygen_refuses_overwrite(runner: CliRunner) -> None:
 
 def test_keygen_accepts_overwrite(runner: CliRunner) -> None:
     with runner.isolated_filesystem():
-        Path(".env").write_text("ROUGHLY_PRIVATE_KEY=existing\n", encoding="utf-8")
+        env_path = Path(".env")
+        env_path.write_text("ROUGHLY_PRIVATE_KEY=existing\n", encoding="utf-8")
+        if os.name == "posix":
+            env_path.chmod(0o644)
         result = runner.invoke(roughly.cli.cli, ["keygen"], input="y\n")
         assert result.exit_code == 0, result.output
-        new_contents = Path(".env").read_text(encoding="utf-8")
+        if os.name == "posix":
+            assert stat.S_IMODE(env_path.stat().st_mode) == 0o600
+        new_contents = env_path.read_text(encoding="utf-8")
         assert "existing" not in new_contents
         assert new_contents.startswith("ROUGHLY_PRIVATE_KEY=")
 
@@ -325,12 +350,28 @@ def test_measure_clean(
 
 
 def test_measure_repeats_once_and_preserves_first_report(runner: CliRunner) -> None:
-    first = {"responses": [{"request": "first"}]}
-    second = {"responses": [{"request": "second"}]}
+    first_report = {"responses": [{"request": "first"}]}
+    second_report = {"responses": [{"request": "second"}]}
+    first_results = [("first",)]
+    second_results = [("second",)]
     with (
         runner.isolated_filesystem(),
-        patch.object(roughly.cli, "_measure", side_effect=[first, second]) as measure,
-        patch.object(roughly.ecosystem, "confirm_malfeasance", side_effect=[True, False]),
+        patch.object(
+            roughly.cli, "_measure", side_effect=[first_results, second_results]
+        ) as measure,
+        patch.object(
+            roughly.ecosystem, "responses_consistent", side_effect=[False, True]
+        ) as consistent,
+        patch.object(
+            roughly.ecosystem,
+            "malfeasance_report",
+            side_effect=[first_report, second_report],
+        ) as make_report,
+        patch.object(
+            roughly.ecosystem,
+            "confirm_malfeasance",
+            side_effect=AssertionError("should not re-verify freshly verified responses"),
+        ),
         patch.object(asyncio, "sleep"),
     ):
         result = runner.invoke(roughly.cli.cli, ["measure"])
@@ -338,4 +379,23 @@ def test_measure_repeats_once_and_preserves_first_report(runner: CliRunner) -> N
         assert "Malfeasance detected." in result.output
         assert "second measurement was consistent" in result.output
         assert measure.await_count == 2
-        assert json.loads(Path("malfeasance_report.json").read_text(encoding="utf-8")) == first
+        assert consistent.call_count == 2
+        make_report.assert_called_once_with(first_results)
+        assert json.loads(Path("malfeasance_report.json").read_text(encoding="utf-8")) == (
+            first_report
+        )
+
+
+def test_cli_reason_explanations_and_error_handling(runner: CliRunner, tmp_path: Path) -> None:
+    assert {"radius", "versions"} <= roughly.cli.REASON_EXPLANATIONS.keys()
+
+    bad_servers = tmp_path / "bad.json"
+    bad_servers.write_text("{not valid json", encoding="utf-8")
+    for subcmd in ("status", "measure"):
+        res = runner.invoke(roughly.cli.cli, [subcmd, "--servers", str(bad_servers)])
+        assert res.exit_code == 2
+        assert "Error:" in res.output
+
+    dir_res = runner.invoke(roughly.cli.cli, ["measure", "--report-location", str(tmp_path)])
+    assert dir_res.exit_code == 2
+    assert "directory" in dir_res.output.lower()
