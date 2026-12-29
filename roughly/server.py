@@ -550,7 +550,7 @@ class Server:
 
     @staticmethod
     def get_time() -> int:
-        return int(time.time())
+        return round(time.time())
 
     @classmethod
     def create(
